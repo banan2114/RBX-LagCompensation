@@ -52,6 +52,10 @@ local Utils = {
 
 		return tMin <= tMax, tMin
 	end
+
+	function warnf(s: string, ...: any)
+		return warn(string.format(s, ...))
+	end
 end
 
 local module = {
@@ -158,18 +162,19 @@ module.GetMatrix = function(obj: CompensatedEntity, itself: boolean?): Matrix?
 	end
 end
 
-module.RecordMatrix = function(obj: CompensatedEntity, tick: number, matrix: Matrix): boolean
+module.RecordMatrix = function(obj: CompensatedEntity, tick: number, matrix: Matrix): boolean | Matrix
 	if not (obj and tick and matrix) then
 		return false
 	end
 
 	if not module.history[tick] then
-		module.history[tick] = {}
+		warnf("RecordMatrix missing history bucket tick=%d obj=%s historySize=%d", tick, obj.Name, table.count(module.history))
+		return false
 	end
 
 	module.history[tick][obj] = matrix
 
-	return true
+	return module.history[tick][obj]
 end
 
 module.DrawMatrix = function(matrix: Matrix)
@@ -224,23 +229,53 @@ module.DropEntity = function(obj: CompensatedEntity): boolean
 	return false
 end
 
+-- this is dem heavy shit, i hate it. if i could kill it - i would
+module.GetMatrixShift = function(a: Matrix, b: Matrix, tolerance: number): number
+	local total = 0
+	local count = 0
+
+	for part, cfA in pairs(a) do
+		local cfB = b[part]
+		if cfB and part.Parent then
+			local len = (cfA.Position - cfB.Position).Magnitude
+			if len > tolerance then
+				total += len
+			end
+			count += 1
+		end
+	end
+
+	if count == 0 then
+		return 0
+	end
+
+	return total / count
+end
+
 module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	local matrix = module.GetMatrix(obj)
 	if not matrix then
+		warnf("failed to get matrix for %s at %s tick", obj.Name, tick)
+		return module.DropEntity(obj)
+	end
+
+	local curRecord = module.RecordMatrix(obj, tick, matrix)
+
+	if not curRecord then
+		warnf("failed to record matrix for %s at %s tick", obj.Name, tick)
 		return module.DropEntity(obj)
 	end
 
 	if obj:IsA("Player") then
 		local prevRecord = module.GetEntryAt(tick - 1, obj)
-		local distance = (prevRecord.Position - obj.Position).Magnitude
+		local shift = module.GetMatrixShift(prevRecord, curRecord, 0.1)
 
-		-- got teleported, no need to backtrack
-		if distance > module.teleported_distance then
+		-- got teleported, drop entity history
+		if shift > module.teleported_distance then
 			return module.DropEntity(obj)
 		end
 	end
 
-	module.RecordMatrix(obj, tick, matrix)
 	return true
 end
 
