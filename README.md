@@ -7,8 +7,8 @@ The server records a per-tick history of every tracked instance's part CFrames. 
 ## How it works
 
 1. `Run()` is called every server step. It snapshots the CFrames of all players' query-able parts (plus any additional tracked entities) into `history[tick]`, and drops snapshots older than `max_time`.
-2. The client timestamps its shot with the server tick it saw and sends it along with the ray.
-3. The server clamps that tick into the valid window with `ValidateTick`, then calls `TraceBullet` to hit-test against the rewound snapshot.
+2. The client sends only the ray. `Resolve` works out the rewind tick from the server's own ping measurement.
+3. The two snapshots around that tick are interpolated and the ray is tested against the resulting hitboxes.
 
 `tick` is an integer derived from `workspace:GetServerTimeNow()` at `tickrate` (default 64): `floor(time * tickrate + 0.5)`.
 
@@ -65,6 +65,7 @@ local result = LagComp.Resolve(player, origin, direction, {
 -- result.tick           : number      (tick the world was rewound to)
 -- result.originAdjusted : boolean     (client origin was snapped to the shooter's position)
 -- result.rejectedByLOS  : boolean     (a hit existed but static geometry blocked it)
+-- result.invalidShooter : boolean     (shooter had no living character; shot refused)
 ```
 
 ## Tracking non-player entities
@@ -82,14 +83,15 @@ LagComp.RemoveAdditionalEntity(npcModel)
 | --- | --- |
 | `Resolve(player, origin, direction, opts?) -> ResolveResult` | **Recommended.** Validated hit resolution: server-estimated rewind, origin clamp, range cap and world line-of-sight check. |
 | `Run()` | Snapshot all tracked instances for the current tick and expire old snapshots. Call once per server step. |
-| `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the snapshot at `tick`. Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
+| `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the world interpolated to `tick` (may be fractional). Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
 | `ResolveTick(player) -> number` | Tick to rewind to, from the server's ping measurement + `interp_delay`, clamped to the window. |
 | `ValidateTick(clientTick) -> number` | Clamp a client-reported tick into `[serverTick - max_ticks, serverTick]` (used by the raw path, not by `Resolve`). |
 | `IsBlocked(from, to, shooter?) -> boolean` | True if static world geometry sits between two points (players/entities/debug parts excluded). |
 | `AddAdditionalEntity(obj)` / `RemoveAdditionalEntity(obj)` | Start / stop tracking a non-player `Model` or `BasePart`. |
 | `DropEntity(obj)` | Forget an entity and all its history. |
 | `ClearHistory(obj)` | Remove an entity from every stored snapshot. |
-| `GetEntryAt(tick, obj) -> Matrix?` | The recorded `Matrix` for `obj` at `tick`, if any. |
+| `GetEntryAt(tick, obj) -> Matrix?` | The raw recorded `Matrix` for `obj` at exactly `tick`, if any. |
+| `SampleAt(tick, obj) -> Matrix?` | Interpolated `Matrix` for `obj` at `tick`; works for ticks that have no snapshot of their own. |
 | `ShowBacktrack(owner, tick)` | Debug: render every other player's rewound hitboxes at `tick`. Requires a `Folder` named `Effects` in `workspace`. |
 
 ### Types
@@ -115,21 +117,25 @@ Set these fields on the returned module before use:
 | --- | --- | --- |
 | `max_time` | `0.5` | Seconds of history to keep. |
 | `max_ticks` | `toTicks(0.5)` | History window in ticks; keep in sync with `max_time`. |
-| `teleported_distance` | `64` | If a player's largest per-part shift between consecutive ticks exceeds this, their pre-teleport history is discarded (the current tick is kept, so they stay hittable). |
+| `teleported_distance` | `64` | If a player's root moves farther than this between two snapshots, it counts as a teleport: nothing is interpolated through the jump. Older snapshots are kept. |
 | `max_range` | `1000` | Studs; hard cap on `Resolve` trace distance. |
 | `interp_delay` | `0.1` | Seconds of client interpolation delay added to ping when `Resolve` picks the rewind tick. |
-| `origin_tolerance` | `12` | Studs; if the client `origin` is farther than this from the shooter's rewound position, `Resolve` snaps it back. |
+| `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. |
 
-`tickrate` (default `64`) lives in the internal `Utils` table and must match the rate at which `Run()` is driven and the client computes its tick.
+`tickrate` (default `64`) lives in the internal `Utils` table.
 
 ## Notes & limitations
 
 - **Server only.** The module is a singleton; there is one shared history for the whole server.
 - **Line of sight is checked against the *current* static world**, not the rewound one. Walls are fine; fast-moving platforms or doors can produce occasional wrong occlusion. Moving cover that needs rewinding should be tracked as an entity and tested separately.
-- **Hits snap to the nearest stored tick.** `Resolve` does not interpolate between the two snapshots bracketing the exact client time, so there is up to ~`1/tickrate` s of positional error at high speeds.
-- **Tick source is wall-clock based.** Ticks come from `GetServerTimeNow()`, not the frame counter, so at frame rates that don't line up with `tickrate` some tick buckets are skipped. Keep `tickrate` at or below your `Run()` rate.
+- **The rewind is rounded to a whole tick**, so `Resolve` can be off by up to half a tick (~8 ms at 64).
+- **Tick source is wall-clock based.** Ticks come from `GetServerTimeNow()`, not the frame counter, so some ticks have no snapshot. Hits are interpolated across the gap, but a lower `Run()` rate still means coarser movement.
 - **Recorded positions are only as trustworthy as network ownership.** By default a player's own character is client-authoritative, so their history reflects what their client replicated. For competitive integrity set character network ownership to the server and/or validate movement speed; the teleport guard is a coarse backstop, not full anti-cheat.
 - **`ShowBacktrack` / debug draw** expect a `workspace.Effects` folder and parent temporary parts there.
+
+## Tests
+
+`LUAU=/path/to/luau tests/run.sh` runs the specs against a mocked Roblox API using the [Luau CLI](https://github.com/luau-lang/luau/releases).
 
 ## License
 
