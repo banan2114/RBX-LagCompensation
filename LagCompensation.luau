@@ -15,9 +15,15 @@ export type HitResult = {
 export type IgnoreSet = {[CompensatedEntity]: boolean}
 
 export type ResolveOptions = {
-	ignore: IgnoreSet?,     -- extra entities to skip (the shooter is always skipped)
-	skipLOS: boolean?,      -- skip the world line-of-sight check
-	range: number?,         -- override module.max_range for this shot
+	ignore: IgnoreSet?,          -- extra entities to skip (the shooter is always skipped)
+	skipLOS: boolean?,           -- skip the world line-of-sight check
+	range: number?,              -- override module.max_range for this shot
+	originTolerance: number?,    -- override module.origin_tolerance for this shot (e.g. third-person cameras)
+}
+
+export type ConfigureOptions = {
+	tickrate: number?,        -- snapshots per second; set via Configure before the first Run()
+	historySeconds: number?,  -- seconds of history to keep; sets max_time and max_ticks together
 }
 
 export type ResolveResult = {
@@ -56,30 +62,45 @@ local Utils = {
 	end
 
 	Utils.IntersectRayWithOBB = function(rayOrigin: Vector3, rayDir: Vector3, partCFrame: CFrame, partSize: Vector3): (boolean, number?)
-		local lp = partCFrame:PointToObjectSpace(rayOrigin)
-		local ld = partCFrame:VectorToObjectSpace(rayDir)
-		local h = partSize * 0.5
+	local lp = partCFrame:PointToObjectSpace(rayOrigin)
+	local ld = partCFrame:VectorToObjectSpace(rayDir)
+	local h = partSize * 0.5
 
-		-- guard against division by zero for rays parallel to a slab axis:
-		-- a zero component would produce inf (ok) or 0/0 = NaN (breaks min/max)
-		local EPS = 1e-9
-		local invX = if math.abs(ld.X) > EPS then 1 / ld.X else math.huge
-		local invY = if math.abs(ld.Y) > EPS then 1 / ld.Y else math.huge
-		local invZ = if math.abs(ld.Z) > EPS then 1 / ld.Z else math.huge
-
-		local t0 = Vector3.new((-h.X - lp.X) * invX, (-h.Y - lp.Y) * invY, (-h.Z - lp.Z) * invZ)
-		local t1 = Vector3.new((h.X - lp.X) * invX, (h.Y - lp.Y) * invY, (h.Z - lp.Z) * invZ)
-
-		-- idk how stack works in luau, so this ok
-		local minX, maxX = math_min(t0.X, t1.X), math_max(t0.X, t1.X)
-		local minY, maxY = math_min(t0.Y, t1.Y), math_max(t0.Y, t1.Y)
-		local minZ, maxZ = math_min(t0.Z, t1.Z), math_max(t0.Z, t1.Z)
-
-		local tMin = math_max(minX, minY, minZ, 0)
-		local tMax = math_min(maxX, maxY, maxZ)
-
-		return tMin <= tMax, tMin
+	-- Slab test per axis. A (near-)parallel axis is handled without
+	-- division: multiplying by inf used to produce NaN (`0 * inf`) when
+	-- the origin sat exactly on a face plane, missing grazing hits.
+	local EPS = 1e-9
+	local function slab(pos: number, dir: number, half: number): (number, number, boolean)
+		if math.abs(dir) <= EPS then
+			if pos < -half or pos > half then
+				return 0, 0, false
+			end
+			return -math.huge, math.huge, true
+		end
+		local inv = 1 / dir
+		local t1 = (-half - pos) * inv
+		local t2 = (half - pos) * inv
+		return math_min(t1, t2), math_max(t1, t2), true
 	end
+
+	local minX, maxX, okX = slab(lp.X, ld.X, h.X)
+	if not okX then
+		return false, nil
+	end
+	local minY, maxY, okY = slab(lp.Y, ld.Y, h.Y)
+	if not okY then
+		return false, nil
+	end
+	local minZ, maxZ, okZ = slab(lp.Z, ld.Z, h.Z)
+	if not okZ then
+		return false, nil
+	end
+
+	local tMin = math_max(minX, minY, minZ, 0)
+	local tMax = math_min(maxX, maxY, maxZ)
+
+	return tMin <= tMax, tMin
+end
 
 	warnf = function(s: string, ...: any)
 		return warn(string.format(s, ...))
@@ -90,16 +111,39 @@ local module = {
 	history = {} :: {[number]: {[CompensatedEntity]: Matrix}},
 	stamps = {} :: {[number]: number},  -- exact (fractional) tick each snapshot was taken at
 	breaks = {} :: {[number]: IgnoreSet}, -- entities that teleported right before a snapshot
+	pingSmooth = {} :: {[Player]: number}, -- exponential moving average of GetNetworkPing, sampled in Run()
 	list = {},
 	max_time = 0.5,
 	max_ticks = Utils.toTicks(0.5),
 	teleported_distance = 64,
+
+	-- optional predicate consulted for every recorded part (on top of
+	-- CanQuery): return false to keep parts (accessories, held tools, ...)
+	-- out of the hitboxes. Set before use; nil means record everything queryable.
+	partFilter = nil :: ((BasePart) -> boolean)?,
 
 	-- safe-resolve layer config (see module.Resolve)
 	max_range = 1000,        -- studs; hard cap on trace distance
 	interp_delay = 0.1,      -- seconds; client interpolation delay added to ping when rewinding
 	origin_tolerance = 12,   -- studs; max allowed gap between client origin and the shooter's rewound position
 }
+
+-- One-call setup for values that must stay in sync. Call before the first Run():
+-- changing tickrate later would reinterpret the stamps already recorded.
+module.Configure = function(opts: ConfigureOptions?)
+	opts = opts or {}
+	if opts.tickrate and opts.tickrate > 0 then
+		Utils.tickrate = opts.tickrate
+	end
+	if opts.historySeconds and opts.historySeconds > 0 then
+		module.max_time = opts.historySeconds
+		module.max_ticks = Utils.toTicks(opts.historySeconds)
+	end
+end
+
+local function isRecordable(part: BasePart): boolean
+	return part.CanQuery and part.Parent ~= nil and (not module.partFilter or module.partFilter(part))
+end
 
 module.ClearHistory = function(obj: CompensatedEntity)
 	for _, snapshot in pairs(module.history) do
@@ -153,7 +197,7 @@ module.GetPlayerMatrix = function(player: Player): Matrix?
 	local result = {}
 
 	for _, part in char:GetDescendants() do
-		if part:IsA("BasePart") and part.CanQuery then
+		if part:IsA("BasePart") and isRecordable(part) then
 			result[part] = part.CFrame
 		end
 	end
@@ -166,23 +210,26 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 		return
 	end
 
+	-- Not parented into the game (destroyed, or despawned by unparenting):
+	-- its descendants may still point at it, but there is nothing in the
+	-- world to record. Returning nil lets Backtrack drop the entity;
+	-- re-register it after parenting it back in.
+	if not obj.Parent then
+		return
+	end
+
 	local result = {}
 
 	-- GetDescendants() does not include the object itself; a part without a
 	-- parent was destroyed (or never added to the game), so do not record it
-	if itself and obj.Parent and obj:IsA("BasePart") and obj.CanQuery then
+	if itself and obj:IsA("BasePart") and isRecordable(obj) then
 		result[obj] = obj.CFrame
 	end
 
 	for _, part in obj:GetDescendants() do
-		if part:IsA("BasePart") and part.CanQuery and part.Parent then
+		if part:IsA("BasePart") and isRecordable(part) then
 			result[part] = part.CFrame
 		end
-	end
-
-	-- nothing left to record (e.g. the entity was destroyed): let Backtrack drop it
-	if not obj.Parent and next(result) == nil then
-		return
 	end
 
 	return result
@@ -214,6 +261,7 @@ end
 module.DrawMatrix = function(matrix: Matrix)
 	local effects = Workspace:FindFirstChild("Effects")
 	if not effects then
+		warnf("DrawMatrix: workspace.Effects not found, debug draw skipped (create a Folder named Effects)")
 		return
 	end
 
@@ -434,6 +482,31 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	return true
 end
 
+-- Ping smoothing: a spike between shots would otherwise make the rewind
+-- tick jump around. Sampled every Run() per player with a ~0.25s time
+-- constant; ResolveTick falls back to the raw value for players that have
+-- not been sampled yet (e.g. Run() has not been called yet).
+local PING_TAU = 0.25
+local lastSampleNow: number? = nil
+
+local function samplePing(player: Player, dt: number)
+	local sampled = player:GetNetworkPing()
+	local prev = module.pingSmooth[player]
+	if prev == nil then
+		module.pingSmooth[player] = sampled
+	elseif dt > 0 then
+		local alpha = 1 - math.exp(-dt / PING_TAU)
+		module.pingSmooth[player] = prev + (sampled - prev) * alpha
+	end
+end
+
+local playerRemoving = Players.PlayerRemoving
+if playerRemoving then
+	playerRemoving:Connect(function(player)
+		module.pingSmooth[player] = nil
+	end)
+end
+
 module.Run = function()
 	local now = workspace:GetServerTimeNow()
 	local tick = Utils.toTicks(now)
@@ -445,9 +518,14 @@ module.Run = function()
 	end
 	module.stamps[tick] = now * Utils.tickrate
 
+	local pingDt = if lastSampleNow then now - lastSampleNow else 0
+
 	for _, player in Players:GetPlayers() do
+		samplePing(player, pingDt)
 		module.Backtrack(player, tick)
 	end
+
+	lastSampleNow = now
 
 	for obj in pairs(module.list) do
 		module.Backtrack(obj, tick)
@@ -557,14 +635,15 @@ end
 -- Server-estimated rewind: how far back the shooter actually saw the world,
 -- derived from the SERVER's ping measurement (not a client-declared timestamp)
 -- plus the client interpolation delay, clamped to the history window.
+-- The tick is fractional (poses interpolate to it exactly) and the ping is
+-- the smoothed value sampled in Run(), so spikes do not jerk the rewind.
 module.ResolveTick = function(player: Player): number
-	local serverTick = Utils.getTickcount()
-	local rewind = Utils.toTicks(player:GetNetworkPing() + module.interp_delay)
+	local now = workspace:GetServerTimeNow() * Utils.tickrate
+	local ping = module.pingSmooth[player] or player:GetNetworkPing()
+	local tick = now - (ping + module.interp_delay) * Utils.tickrate
+	local oldest = now - module.max_ticks
 
-	local tick = serverTick - rewind
-	local oldest = serverTick - module.max_ticks
-
-	return math_max(oldest, math_min(serverTick, tick))
+	return math_max(oldest, math_min(now, tick))
 end
 
 -- True if solid world geometry sits between `from` and `to`. Players, tracked
@@ -639,8 +718,8 @@ end
 -- Is `origin` a place the shooter could have fired from? Shooters see themselves
 -- without delay, so compare with the live position first, then with the closest
 -- one since the rewound tick (never reaching back past a teleport).
-local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, origin: Vector3, tick: number, ignore: IgnoreSet?): boolean
-	local tolerance = module.origin_tolerance
+local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, origin: Vector3, tick: number, ignore: IgnoreSet?, toleranceOverride: number?): boolean
+	local tolerance = toleranceOverride or module.origin_tolerance
 
 	if (origin - liveRef).Magnitude <= tolerance and canReach(live, liveRef, origin, ignore) then
 		return true
@@ -669,6 +748,48 @@ local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, ori
 	return best ~= nil and bestRef ~= nil and canReach(best, bestRef, origin, ignore)
 end
 
+-- Validates the shooter and clamps a spoofed origin. Returns the origin to
+-- trace from (nil when the shooter has no living character) and whether it
+-- was adjusted. Shooters see themselves without delay, so the live position
+-- is the reference; see isOriginValid for the recent-positions fallback.
+local function checkedOrigin(player: Player, origin: Vector3, tick: number, options: ResolveOptions): (Vector3?, boolean)
+	local shooterMatrix = module.GetPlayerMatrix(player)
+	local ref = shooterMatrix and module.GetReferencePosition(shooterMatrix)
+	if not (shooterMatrix and ref) then
+		return nil, false
+	end
+
+	if not isOriginValid(player, shooterMatrix, ref, origin, tick, options.ignore, options.originTolerance) then
+		return ref, true
+	end
+
+	return origin, false
+end
+
+local function buildSkip(player: Player, options: ResolveOptions): IgnoreSet
+	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
+	if options.ignore then
+		for obj in pairs(options.ignore) do
+			skip[obj] = true
+		end
+	end
+	return skip
+end
+
+local function traceShot(player: Player, origin: Vector3, dirUnit: Vector3, tick: number, skip: IgnoreSet, options: ResolveOptions): (HitResult?, boolean)
+	local range = options.range or module.max_range
+	local hit = module.TraceBullet(origin, dirUnit, tick, skip)
+	if hit and hit.Distance > range then
+		hit = nil
+	end
+
+	if hit and not options.skipLOS and module.IsBlocked(origin, hit.Position, player) then
+		return nil, true
+	end
+
+	return hit, false
+end
+
 -- High-level, validated hit resolution. Prefer this over calling TraceBullet
 -- directly from a remote handler: it fixes the rewind amount server-side,
 -- refuses shooters without a living character, clamps a spoofed origin to the
@@ -692,41 +813,49 @@ module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, o
 	local dirUnit = direction.Unit
 
 	-- without a living character there is nothing to validate the origin against
-	local shooterMatrix = module.GetPlayerMatrix(player)
-	local ref = shooterMatrix and module.GetReferencePosition(shooterMatrix)
-	if not (shooterMatrix and ref) then
+	local checked, adjusted = checkedOrigin(player, origin, tick, options)
+	if not checked then
 		result.invalidShooter = true
 		return result
 	end
+	result.originAdjusted = adjusted
 
-	-- clamp a spoofed origin to where the shooter actually is
-	if not isOriginValid(player, shooterMatrix, ref, origin, tick, options.ignore) then
-		origin = ref
-		result.originAdjusted = true
-	end
-
-	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
-	if options.ignore then
-		for obj in pairs(options.ignore) do
-			skip[obj] = true
-		end
-	end
-
-	local range = options.range or module.max_range
-	-- TraceBullet re-normalizes direction and returns an unbounded distance, so
-	-- the range cap must be enforced here on the returned Distance.
-	local hit = module.TraceBullet(origin, dirUnit, tick, skip)
-	if hit and hit.Distance > range then
-		hit = nil
-	end
-
-	if hit and not options.skipLOS and module.IsBlocked(origin, hit.Position, player) then
-		hit = nil
-		result.rejectedByLOS = true
-	end
-
+	local hit, rejectedByLOS = traceShot(player, checked, dirUnit, tick, buildSkip(player, options), options)
 	result.hit = hit
+	result.rejectedByLOS = rejectedByLOS
 	return result
+end
+
+-- Resolve several directions (shotgun pellets, burst fire) with ONE shooter
+-- validation and ONE rewind tick. Returns one result per direction, in order;
+-- zero-length directions simply never hit.
+module.ResolveMany = function(player: Player, origin: Vector3, directions: {Vector3}, opts: ResolveOptions?): {ResolveResult}
+	local options = opts or {}
+	local tick = module.ResolveTick(player)
+	local checked, adjusted = checkedOrigin(player, origin, tick, options)
+	local skip = buildSkip(player, options)
+
+	local results: {ResolveResult} = {}
+	for i, direction in ipairs(directions) do
+		local result: ResolveResult = {
+			hit = nil,
+			tick = tick,
+			originAdjusted = false,
+			rejectedByLOS = false,
+			invalidShooter = checked == nil,
+		}
+
+		if checked and direction.Magnitude >= 1e-4 then
+			local hit, rejectedByLOS = traceShot(player, checked, direction.Unit, tick, skip, options)
+			result.originAdjusted = adjusted
+			result.rejectedByLOS = rejectedByLOS
+			result.hit = hit
+		end
+
+		results[i] = result
+	end
+
+	return results
 end
 
 return module

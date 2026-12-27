@@ -6,7 +6,7 @@ The server records a per-tick history of every tracked instance's part CFrames. 
 
 ## How it works
 
-1. `Run()` is called every server step. It snapshots the CFrames of all players' query-able parts (plus any additional tracked entities) into `history[tick]`, and drops snapshots older than `max_time`.
+1. `Run()` is called every server step. It snapshots the CFrames of all players' query-able parts (plus any additional tracked entities) into `history[tick]`, and drops snapshots older than the configured history window (see Configuration).
 2. The client sends only the ray. `Resolve` works out the rewind tick from the server's own ping measurement.
 3. The two snapshots around that tick are interpolated and the ray is tested against the resulting hitboxes.
 
@@ -29,19 +29,33 @@ RunService.Heartbeat:Connect(function()
 end)
 
 fireRemote.OnServerEvent:Connect(function(player, origin, direction)
-	local result = LagComp.Resolve(player, origin, direction)
-	if result.hit then
-		-- result.hit.Instance, result.hit.Part, result.hit.Position, result.hit.Distance
-		applyDamage(result.hit.Instance)
+	-- remote arguments are client-controlled: check types before use
+	if typeof(origin) ~= "Vector3" or typeof(direction) ~= "Vector3" then
+		return
 	end
+	local result = LagComp.Resolve(player, origin, direction)
+	if result.invalidShooter or not result.hit then
+		return
+	end
+	-- result.hit.Instance, result.hit.Part, result.hit.Position, result.hit.Distance
+	applyDamage(result.hit.Instance)
 end)
 ```
 
 **Client** — just send where you aimed:
 
 ```lua
-fireRemote:FireServer(muzzlePosition, aimDirection)
+local camera = workspace.CurrentCamera
+local cf = camera:GetRenderCFrame()
+fireRemote:FireServer(cf.Position, cf.LookVector) -- first person: camera sits at the head
 ```
+
+In third person, sending the camera position often lands farther than
+`origin_tolerance` from the character (and behind walls the camera sees
+through). Send the muzzle/tool position instead, or pass a per-shot
+`{originTolerance = ...}` — the line-of-sight check from the body to the
+origin still applies, so a larger tolerance cannot be used to shoot
+through walls.
 
 `Resolve` fixes the rewind amount from the server's own ping measurement, so the
 client does **not** send a timestamp. It also clamps a spoofed `origin` to the
@@ -59,6 +73,7 @@ doing your own validation.
 local result = LagComp.Resolve(player, origin, direction, {
 	ignore  = { [otherEntity] = true }, -- extra entities to skip (shooter always skipped)
 	range   = 500,                      -- override module.max_range for this shot
+	originTolerance = 20,               -- override module.origin_tolerance for this shot
 	skipLOS = false,                    -- set true to skip the world line-of-sight check
 })
 -- result.hit            : HitResult?  (nil if nothing hit or the hit was rejected)
@@ -77,21 +92,25 @@ LagComp.AddAdditionalEntity(npcModel)    -- Model or BasePart
 LagComp.RemoveAdditionalEntity(npcModel)
 ```
 
+Tracked entities must be parented into the game. Destroying an entity — or despawning it by setting its `Parent` to `nil` — drops it from tracking automatically (its history is erased); register it again after parenting it back in if it should be tracked again.
+
 ## API
 
 | Function | Description |
 | --- | --- |
 | `Resolve(player, origin, direction, opts?) -> ResolveResult` | **Recommended.** Validated hit resolution: server-estimated rewind, origin clamp, range cap and world line-of-sight check. |
+| `ResolveMany(player, origin, directions, opts?) -> {ResolveResult}` | Like `Resolve`, but validates the shooter/origin once and traces many directions at the same tick (shotgun pellets). One result per direction, in order. |
+| `Configure({tickrate?, historySeconds?})` | One-call setup: sets `tickrate` and the history window (`max_time` + `max_ticks`) together. Call before the first `Run()`. |
 | `Run()` | Snapshot all tracked instances for the current tick and expire old snapshots. Call once per server step. |
 | `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the world interpolated to `tick` (may be fractional). Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
-| `ResolveTick(player) -> number` | Tick to rewind to, from the server's ping measurement + `interp_delay`, clamped to the window. |
+| `ResolveTick(player) -> number` | Fractional tick to rewind to: server time minus (smoothed ping + `interp_delay`), clamped to the window. Ping is an exponential moving average sampled in `Run()` (~0.25 s), so spikes do not jerk the rewind. |
 | `ValidateTick(clientTick) -> number` | Clamp a client-reported tick into `[serverTick - max_ticks, serverTick]` (used by the raw path, not by `Resolve`). |
 | `IsBlocked(from, to, shooter?) -> boolean` | True if static world geometry sits between two points (players/entities/debug parts excluded). |
 | `AddAdditionalEntity(obj)` / `RemoveAdditionalEntity(obj)` | Start / stop tracking a non-player `Model` or `BasePart`. |
 | `DropEntity(obj)` | Forget an entity and all its history. |
 | `ClearHistory(obj)` | Remove an entity from every stored snapshot. |
 | `GetEntryAt(tick, obj) -> Matrix?` | The raw recorded `Matrix` for `obj` at exactly `tick`, if any. |
-| `SampleAt(tick, obj) -> Matrix?` | Interpolated `Matrix` for `obj` at `tick`; works for ticks that have no snapshot of their own. |
+| `SampleAt(tick, obj) -> Matrix?` | Interpolated `Matrix` for `obj` at `tick`; works for ticks that have no snapshot of their own. Outside the stored window it clamps to the nearest snapshot within `max_ticks`, otherwise returns `nil`. |
 | `ShowBacktrack(owner, tick)` | Debug: render every other player's rewound hitboxes at `tick`. Requires a `Folder` named `Effects` in `workspace`. |
 
 ### Types
@@ -120,18 +139,21 @@ Set these fields on the returned module before use:
 | `teleported_distance` | `64` | If a tracked entity's reference point (root for players, the part itself for BasePart entities) moves farther than this between two snapshots, it counts as a teleport: nothing is interpolated through the jump. Older snapshots are kept. |
 | `max_range` | `1000` | Studs; hard cap on `Resolve` trace distance. |
 | `interp_delay` | `0.1` | Seconds of client interpolation delay added to ping when `Resolve` picks the rewind tick. |
-| `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. |
+| `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. Override per shot with `ResolveOptions.originTolerance` (e.g. third-person cameras). |
+| `partFilter` | `nil` | Optional `(part: BasePart) -> boolean`, consulted for every recorded part on top of `CanQuery`. Return `false` to keep parts (accessories, held tools, purely cosmetic parts) out of the hitboxes. Set before use. |
 
-`tickrate` (default `64`) lives in the internal `Utils` table.
+`tickrate` (default `64`) lives in the internal `Utils` table; set it with `Configure({tickrate = ...})` before the first `Run()`. Calling `Run()` at a lower rate than `tickrate` still works — poses interpolate across the gaps — but movement sampling gets coarser.
 
 ## Notes & limitations
 
 - **Server only.** The module is a singleton; there is one shared history for the whole server.
 - **Line of sight is checked against the *current* static world**, not the rewound one. Walls are fine; fast-moving platforms or doors can produce occasional wrong occlusion. Moving cover that needs rewinding should be tracked as an entity and tested separately.
-- **The rewind is rounded to a whole tick**, so `Resolve` can be off by up to half a tick (~8 ms at 64).
+- **The rewind tick is fractional**, but it is still an estimate: it assumes in/out network delay is symmetric and the client adds exactly `interp_delay` of interpolation, and the smoothed ping lags real ping changes by a few hundred milliseconds after a step change.
 - **Tick source is wall-clock based.** Ticks come from `GetServerTimeNow()`, not the frame counter, so some ticks have no snapshot. Hits are interpolated across the gap, but a lower `Run()` rate still means coarser movement.
 - **Recorded positions are only as trustworthy as network ownership.** By default a player's own character is client-authoritative, so their history reflects what their client replicated. For competitive integrity set character network ownership to the server and/or validate movement speed; the teleport guard is a coarse backstop, not full anti-cheat.
-- **`ShowBacktrack` / debug draw** expect a `workspace.Effects` folder and parent temporary parts there.
+- **`ShowBacktrack` / debug draw** expect a `workspace.Effects` folder and parent temporary parts there; without one they warn once and draw nothing.
+- **No hits at all?** Check, in order: `Run()` runs on the server every `Heartbeat`; character parts have `CanQuery = true` (parts failing `partFilter` are also skipped); the shooter has a living character (`result.invalidShooter`); `result.originAdjusted` — the client origin was snapped because it was too far from the shooter's body or behind geometry (see `origin_tolerance`).
+- **Shots land where the target *was*:** tune `interp_delay` against how your client actually renders remote players; the rewind is the smoothed `GetNetworkPing()` (round trip, sampled in `Run()`) + `interp_delay`, clamped to the history window, so very high ping players are under-compensated once they hit the window cap.
 
 ## Tests
 
