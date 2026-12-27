@@ -100,7 +100,8 @@ Tracked entities must be parented into the game. Destroying an entity — or des
 | --- | --- |
 | `Resolve(player, origin, direction, opts?) -> ResolveResult` | **Recommended.** Validated hit resolution: server-estimated rewind, origin clamp, range cap and world line-of-sight check. |
 | `ResolveMany(player, origin, directions, opts?) -> {ResolveResult}` | Like `Resolve`, but validates the shooter/origin once and traces many directions at the same tick (shotgun pellets). One result per direction, in order. |
-| `Configure({tickrate?, historySeconds?})` | One-call setup: sets `tickrate` and the history window (`max_time` + `max_ticks`) together. Call before the first `Run()`. |
+| `Configure({tickrate?, historySeconds?})` | One-call setup: sets `tickrate` (clamped 8..240) and the history window (`max_time` + `max_ticks`, clamped 0.1..2 s) together. Call before the first `Run()`. |
+| `InvalidatePartCache(obj)` | Drop the cached part list for a character/entity root (automatic on descendant add/remove in-game); also resamples part sizes used for the internal bounding spheres. |
 | `Run()` | Snapshot all tracked instances for the current tick and expire old snapshots. Call once per server step. |
 | `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the world interpolated to `tick` (may be fractional). Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
 | `ResolveTick(player) -> number` | Fractional tick to rewind to: server time minus (smoothed ping + `interp_delay`), clamped to the window. Ping is an exponential moving average sampled in `Run()` (~0.25 s), so spikes do not jerk the rewind. |
@@ -128,6 +129,12 @@ type HitResult = {
 }
 ```
 
+## Scope & boundaries
+
+The library does one thing: record snapshots and resolve hitscan shots against rewound poses. It intentionally does not handle aim-direction validation against the camera/facing (do that in your weapon handler if your game needs it), fire rate/ammo/reload, damage/armor/team rules, movement anti-cheat or network ownership, or projectile simulation.
+
+At its boundary, `Resolve`/`ResolveMany` refuse malformed shots (non-`Vector3` or non-finite `origin`/`direction`) with a normal no-hit result instead of erroring. `TraceBullet` is a raw primitive and trusts its inputs — validate before calling it with client-supplied values. `Configure` clamps `tickrate` to 8..240 and the history window to 0.1..2 s, and the effective origin tolerance (including the per-shot override) is clamped to 128 studs.
+
 ## Configuration
 
 Set these fields on the returned module before use:
@@ -139,10 +146,10 @@ Set these fields on the returned module before use:
 | `teleported_distance` | `64` | If a tracked entity's reference point (root for players, the part itself for BasePart entities) moves farther than this between two snapshots, it counts as a teleport: nothing is interpolated through the jump. Older snapshots are kept. |
 | `max_range` | `1000` | Studs; hard cap on `Resolve` trace distance. |
 | `interp_delay` | `0.1` | Seconds of client interpolation delay added to ping when `Resolve` picks the rewind tick. |
-| `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. Override per shot with `ResolveOptions.originTolerance` (e.g. third-person cameras). |
-| `partFilter` | `nil` | Optional `(part: BasePart) -> boolean`, consulted for every recorded part on top of `CanQuery`. Return `false` to keep parts (accessories, held tools, purely cosmetic parts) out of the hitboxes. Set before use. |
+| `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. Override per shot with `ResolveOptions.originTolerance` (e.g. third-person cameras); the effective value is clamped to 128 studs. |
+| `partFilter` | `nil` | Optional `(part: BasePart) -> boolean`, consulted for every recorded part on top of `CanQuery`. Return `false` to keep parts (accessories, held tools, purely cosmetic parts) out of the hitboxes. Set before use; it runs inside `Run()`, so keep it cheap and non-erroring. Part lists are cached per character/entity and invalidated automatically when descendants are added or removed (`module.InvalidatePartCache(obj)` forces it). |
 
-`tickrate` (default `64`) lives in the internal `Utils` table; set it with `Configure({tickrate = ...})` before the first `Run()`. Calling `Run()` at a lower rate than `tickrate` still works — poses interpolate across the gaps — but movement sampling gets coarser.
+`tickrate` (default `64`, clamped to 8..240 by `Configure`) is mirrored from `module.tickrate` into the internal `Utils` table on every `Run()`; set it with `Configure({tickrate = ...})` (or the module field) before the first `Run()`. Calling `Run()` at a lower rate than `tickrate` still works — poses interpolate across the gaps — but movement sampling gets coarser.
 
 ## Notes & limitations
 

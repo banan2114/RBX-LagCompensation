@@ -1,11 +1,17 @@
 -- Minimal stand-ins for the Roblox API used by LagCompensation.luau (axis-aligned parts only).
 local NOW = 1798400000.0
-local V={} V.__index=function(s,k) if k=="Magnitude" then return math.sqrt(s.X*s.X+s.Y*s.Y+s.Z*s.Z) elseif k=="Unit" then local m=math.sqrt(s.X*s.X+s.Y*s.Y+s.Z*s.Z) return V.n(s.X/m,s.Y/m,s.Z/m) end end
+local V={__type="Vector3"} V.__index=function(s,k) if k=="Magnitude" then return math.sqrt(s.X*s.X+s.Y*s.Y+s.Z*s.Z) elseif k=="Unit" then local m=math.sqrt(s.X*s.X+s.Y*s.Y+s.Z*s.Z) return V.n(s.X/m,s.Y/m,s.Z/m) end end
 function V.n(x,y,z) return setmetatable({X=x or 0,Y=y or 0,Z=z or 0},V) end
 V.__add=function(a,b) return V.n(a.X+b.X,a.Y+b.Y,a.Z+b.Z) end
 V.__sub=function(a,b) return V.n(a.X-b.X,a.Y-b.Y,a.Z-b.Z) end
 V.__mul=function(a,b) if type(b)=="number" then return V.n(a.X*b,a.Y*b,a.Z*b) else return V.n(b.X*a,b.Y*a,b.Z*a) end end
 local Vector3={new=V.n}
+-- luau-web typeof() reports tables; emulate Roblox typeof(Vector3) via __type
+local _typeof=typeof
+function typeof(v)
+	if type(v)=="table" then local mt=getmetatable(v) if mt and mt.__type then return mt.__type end end
+	return _typeof(v)
+end
 local C={} C.__index=C
 local function cf(p) return setmetatable({Position=p},C) end
 function C:PointToObjectSpace(p) return p-self.Position end
@@ -16,8 +22,24 @@ local I={} I.__index=I
 function I:IsA(c) if c=="Instance" then return true end if c=="BasePart" then return self.Class=="Part" end return self.Class==c end
 function I:GetDescendants() local r={} local function w(o) for _,c in o.kids do table.insert(r,c) w(c) end end w(self) return r end
 function I:FindFirstChildOfClass(c) for _,k in self.kids do if k.Class==c then return k end end return nil end
-function I:Destroy() for _,d in self:GetDescendants() do d.Parent=nil end self.Parent=nil self.kids={} end
-local function new(class,name,parent) local o=setmetatable({Class=class,Name=name,Parent=parent,kids={},CanQuery=true},I) if parent and parent.kids then table.insert(parent.kids,o) end return o end
+function I:Destroy()
+	if self.Parent and self.Parent.DescendantRemoving then self.Parent.DescendantRemoving:Fire(self) end
+	self.AncestryChanged:Fire(self, nil)
+	for _,d in self:GetDescendants() do d.Parent=nil end
+	self.Parent=nil
+	self.kids={}
+end
+local function signal()
+	local s={listeners={}}
+	function s:Connect(fn) table.insert(self.listeners,fn) return {Disconnect=function() end} end
+	function s:Fire(...) for _,fn in self.listeners do fn(...) end end
+	return s
+end
+local function new(class,name,parent)
+	local o=setmetatable({Class=class,Name=name,Parent=parent,kids={},CanQuery=true,DescendantAdded=signal(),DescendantRemoving=signal(),AncestryChanged=signal()},I)
+	if parent and parent.kids then table.insert(parent.kids,o) parent.DescendantAdded:Fire(o) end
+	return o
+end
 local function part(name,parent,pos,size) local p=new("Part",name,parent) p.CFrame=cf(pos) p.Size=size or V.n(2,2,1) return p end
 local WALLS={}
 local wsroot=new("Workspace","Workspace",nil)
