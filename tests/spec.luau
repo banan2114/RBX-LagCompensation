@@ -173,6 +173,66 @@ test("destroyed tracked entity is dropped", function()
 	assert(next(M.list) == nil, "entity still tracked")
 end)
 
+test("per-shot originTolerance accepts a clear far origin but not through a wall", function()
+	local s = player("S", ORIGIN)
+	player("T", V.n(0, 0, 50))
+	run(M, 60, 64)
+	local far = V.n(0, 0, 30) -- beyond the default tolerance, clear path
+	local def = M.Resolve(s, far, FWD)
+	assert(def.originAdjusted, "default tolerance should snap")
+	local wide = M.Resolve(s, far, FWD, {originTolerance = 40})
+	assert(wide.hit and not wide.originAdjusted, "wide tolerance should keep the origin")
+	table.insert(WALLS, part("Wall", wsroot, V.n(0, 0, 5), V.n(100, 100, 4)))
+	local thru = M.Resolve(s, far, FWD, {originTolerance = 40})
+	assert(not thru.hit and thru.originAdjusted, "still cannot shoot through the wall")
+end)
+
+test("partFilter excludes parts from the hitboxes", function()
+	local sh = player("S", ORIGIN)
+	local t = player("T", V.n(0, 0, 50))
+	local acc = part("Handle", t.Character, V.n(0, 0, 25))
+	M.partFilter = function(part) return part.Name ~= "Handle" end
+	run(M, 60, 64)
+	local skipped = M.Resolve(sh, ORIGIN, FWD)
+	M.partFilter = nil
+	run(M, 64, 64)
+	local recorded = M.Resolve(sh, ORIGIN, FWD)
+	assert(skipped.hit and skipped.hit.Instance == t and not skipped.hit.matrix[acc], "filtered accessory must not block or be recorded")
+	assert(recorded.hit and recorded.hit.matrix[acc], "unfiltered accessory must be recorded")
+end)
+
+test("ResolveMany validates once and traces each pellet", function()
+	local sh = player("S", ORIGIN)
+	local t1 = player("T1", V.n(0, 0, 50))
+	local t2 = player("T2", V.n(10, 0, 50))
+	run(M, 60, 64)
+	local results = M.ResolveMany(sh, V.n(0, 0, 500), {V.n(0, 0, 1), V.n(10, 0, 50), V.n(0, 0, 0)})
+	assert(#results == 3, "one result per direction")
+	assert(results[1].hit and results[1].hit.Instance == t1 and results[1].originAdjusted, "pellet 1")
+	assert(results[2].hit and results[2].hit.Instance == t2, "pellet 2")
+	assert(not results[3].hit, "zero direction never hits")
+	sh.Character = nil
+	local dead = M.ResolveMany(sh, ORIGIN, {FWD, FWD})
+	assert(#dead == 2 and dead[1].invalidShooter and dead[2].invalidShooter and not dead[1].hit, "invalid shooter refuses every pellet")
+end)
+
+test("Configure sets tickrate and history window together", function()
+	M.Configure({tickrate = 10, historySeconds = 1})
+	local serverTick, maxTicks = M.ValidateTick(math.huge), M.max_ticks
+	M.Configure({tickrate = 64, historySeconds = 0.5})
+	assert(serverTick == math.floor(NOW * 10 + 0.5), serverTick)
+	assert(maxTicks == 10, maxTicks)
+	assert(M.max_ticks == 32, "restored")
+end)
+
+test("DrawMatrix without an Effects folder does not error", function()
+	local t = player("T", ORIGIN)
+	run(M, 5, 64)
+	local matrix = M.SampleAt(math.floor(NOW * 64), t)
+	assert(matrix, "snapshot exists")
+	M.DrawMatrix(matrix) -- mock workspace has no Effects child: warn + skip, never throw
+end)
+
 test("ValidateTick clamps", function()
 	local now = math.floor(NOW * 64 + 0.5)
 	for _, lag in { 0, 3, 11, 32 } do assert(M.ValidateTick(now - lag) == now - lag) end

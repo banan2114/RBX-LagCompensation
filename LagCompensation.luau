@@ -15,9 +15,15 @@ export type HitResult = {
 export type IgnoreSet = {[CompensatedEntity]: boolean}
 
 export type ResolveOptions = {
-	ignore: IgnoreSet?,     -- extra entities to skip (the shooter is always skipped)
-	skipLOS: boolean?,      -- skip the world line-of-sight check
-	range: number?,         -- override module.max_range for this shot
+	ignore: IgnoreSet?,          -- extra entities to skip (the shooter is always skipped)
+	skipLOS: boolean?,           -- skip the world line-of-sight check
+	range: number?,              -- override module.max_range for this shot
+	originTolerance: number?,    -- override module.origin_tolerance for this shot (e.g. third-person cameras)
+}
+
+export type ConfigureOptions = {
+	tickrate: number?,        -- snapshots per second; set via Configure before the first Run()
+	historySeconds: number?,  -- seconds of history to keep; sets max_time and max_ticks together
 }
 
 export type ResolveResult = {
@@ -95,11 +101,33 @@ local module = {
 	max_ticks = Utils.toTicks(0.5),
 	teleported_distance = 64,
 
+	-- optional predicate consulted for every recorded part (on top of
+	-- CanQuery): return false to keep parts (accessories, held tools, ...)
+	-- out of the hitboxes. Set before use; nil means record everything queryable.
+	partFilter = nil :: ((BasePart) -> boolean)?,
+
 	-- safe-resolve layer config (see module.Resolve)
 	max_range = 1000,        -- studs; hard cap on trace distance
 	interp_delay = 0.1,      -- seconds; client interpolation delay added to ping when rewinding
 	origin_tolerance = 12,   -- studs; max allowed gap between client origin and the shooter's rewound position
 }
+
+-- One-call setup for values that must stay in sync. Call before the first Run():
+-- changing tickrate later would reinterpret the stamps already recorded.
+module.Configure = function(opts: ConfigureOptions?)
+	opts = opts or {}
+	if opts.tickrate and opts.tickrate > 0 then
+		Utils.tickrate = opts.tickrate
+	end
+	if opts.historySeconds and opts.historySeconds > 0 then
+		module.max_time = opts.historySeconds
+		module.max_ticks = Utils.toTicks(opts.historySeconds)
+	end
+end
+
+local function isRecordable(part: BasePart): boolean
+	return part.CanQuery and part.Parent ~= nil and (not module.partFilter or module.partFilter(part))
+end
 
 module.ClearHistory = function(obj: CompensatedEntity)
 	for _, snapshot in pairs(module.history) do
@@ -153,7 +181,7 @@ module.GetPlayerMatrix = function(player: Player): Matrix?
 	local result = {}
 
 	for _, part in char:GetDescendants() do
-		if part:IsA("BasePart") and part.CanQuery then
+		if part:IsA("BasePart") and isRecordable(part) then
 			result[part] = part.CFrame
 		end
 	end
@@ -170,12 +198,12 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 
 	-- GetDescendants() does not include the object itself; a part without a
 	-- parent was destroyed (or never added to the game), so do not record it
-	if itself and obj.Parent and obj:IsA("BasePart") and obj.CanQuery then
+	if itself and obj:IsA("BasePart") and isRecordable(obj) then
 		result[obj] = obj.CFrame
 	end
 
 	for _, part in obj:GetDescendants() do
-		if part:IsA("BasePart") and part.CanQuery and part.Parent then
+		if part:IsA("BasePart") and isRecordable(part) then
 			result[part] = part.CFrame
 		end
 	end
@@ -214,6 +242,7 @@ end
 module.DrawMatrix = function(matrix: Matrix)
 	local effects = Workspace:FindFirstChild("Effects")
 	if not effects then
+		warnf("DrawMatrix: workspace.Effects not found, debug draw skipped (create a Folder named Effects)")
 		return
 	end
 
@@ -639,8 +668,8 @@ end
 -- Is `origin` a place the shooter could have fired from? Shooters see themselves
 -- without delay, so compare with the live position first, then with the closest
 -- one since the rewound tick (never reaching back past a teleport).
-local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, origin: Vector3, tick: number, ignore: IgnoreSet?): boolean
-	local tolerance = module.origin_tolerance
+local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, origin: Vector3, tick: number, ignore: IgnoreSet?, toleranceOverride: number?): boolean
+	local tolerance = toleranceOverride or module.origin_tolerance
 
 	if (origin - liveRef).Magnitude <= tolerance and canReach(live, liveRef, origin, ignore) then
 		return true
@@ -669,6 +698,48 @@ local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, ori
 	return best ~= nil and bestRef ~= nil and canReach(best, bestRef, origin, ignore)
 end
 
+-- Validates the shooter and clamps a spoofed origin. Returns the origin to
+-- trace from (nil when the shooter has no living character) and whether it
+-- was adjusted. Shooters see themselves without delay, so the live position
+-- is the reference; see isOriginValid for the recent-positions fallback.
+local function checkedOrigin(player: Player, origin: Vector3, tick: number, options: ResolveOptions): (Vector3?, boolean)
+	local shooterMatrix = module.GetPlayerMatrix(player)
+	local ref = shooterMatrix and module.GetReferencePosition(shooterMatrix)
+	if not (shooterMatrix and ref) then
+		return nil, false
+	end
+
+	if not isOriginValid(player, shooterMatrix, ref, origin, tick, options.ignore, options.originTolerance) then
+		return ref, true
+	end
+
+	return origin, false
+end
+
+local function buildSkip(player: Player, options: ResolveOptions): IgnoreSet
+	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
+	if options.ignore then
+		for obj in pairs(options.ignore) do
+			skip[obj] = true
+		end
+	end
+	return skip
+end
+
+local function traceShot(player: Player, origin: Vector3, dirUnit: Vector3, tick: number, skip: IgnoreSet, options: ResolveOptions): (HitResult?, boolean)
+	local range = options.range or module.max_range
+	local hit = module.TraceBullet(origin, dirUnit, tick, skip)
+	if hit and hit.Distance > range then
+		hit = nil
+	end
+
+	if hit and not options.skipLOS and module.IsBlocked(origin, hit.Position, player) then
+		return nil, true
+	end
+
+	return hit, false
+end
+
 -- High-level, validated hit resolution. Prefer this over calling TraceBullet
 -- directly from a remote handler: it fixes the rewind amount server-side,
 -- refuses shooters without a living character, clamps a spoofed origin to the
@@ -692,41 +763,49 @@ module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, o
 	local dirUnit = direction.Unit
 
 	-- without a living character there is nothing to validate the origin against
-	local shooterMatrix = module.GetPlayerMatrix(player)
-	local ref = shooterMatrix and module.GetReferencePosition(shooterMatrix)
-	if not (shooterMatrix and ref) then
+	local checked, adjusted = checkedOrigin(player, origin, tick, options)
+	if not checked then
 		result.invalidShooter = true
 		return result
 	end
+	result.originAdjusted = adjusted
 
-	-- clamp a spoofed origin to where the shooter actually is
-	if not isOriginValid(player, shooterMatrix, ref, origin, tick, options.ignore) then
-		origin = ref
-		result.originAdjusted = true
-	end
-
-	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
-	if options.ignore then
-		for obj in pairs(options.ignore) do
-			skip[obj] = true
-		end
-	end
-
-	local range = options.range or module.max_range
-	-- TraceBullet re-normalizes direction and returns an unbounded distance, so
-	-- the range cap must be enforced here on the returned Distance.
-	local hit = module.TraceBullet(origin, dirUnit, tick, skip)
-	if hit and hit.Distance > range then
-		hit = nil
-	end
-
-	if hit and not options.skipLOS and module.IsBlocked(origin, hit.Position, player) then
-		hit = nil
-		result.rejectedByLOS = true
-	end
-
+	local hit, rejectedByLOS = traceShot(player, checked, dirUnit, tick, buildSkip(player, options), options)
 	result.hit = hit
+	result.rejectedByLOS = rejectedByLOS
 	return result
+end
+
+-- Resolve several directions (shotgun pellets, burst fire) with ONE shooter
+-- validation and ONE rewind tick. Returns one result per direction, in order;
+-- zero-length directions simply never hit.
+module.ResolveMany = function(player: Player, origin: Vector3, directions: {Vector3}, opts: ResolveOptions?): {ResolveResult}
+	local options = opts or {}
+	local tick = module.ResolveTick(player)
+	local checked, adjusted = checkedOrigin(player, origin, tick, options)
+	local skip = buildSkip(player, options)
+
+	local results: {ResolveResult} = {}
+	for i, direction in ipairs(directions) do
+		local result: ResolveResult = {
+			hit = nil,
+			tick = tick,
+			originAdjusted = false,
+			rejectedByLOS = false,
+			invalidShooter = checked == nil,
+		}
+
+		if checked and direction.Magnitude >= 1e-4 then
+			local hit, rejectedByLOS = traceShot(player, checked, direction.Unit, tick, skip, options)
+			result.originAdjusted = adjusted
+			result.rejectedByLOS = rejectedByLOS
+			result.hit = hit
+		end
+
+		results[i] = result
+	end
+
+	return results
 end
 
 return module
