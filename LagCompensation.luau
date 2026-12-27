@@ -25,6 +25,7 @@ export type ResolveResult = {
 	tick: number,           -- the tick the world was rewound to
 	originAdjusted: boolean,-- true if the client origin was snapped to the shooter's position
 	rejectedByLOS: boolean, -- true if a hit existed but world geometry blocked it
+	invalidShooter: boolean,-- true if the shooter had no living character, so the shot was refused
 }
 
 local math_min, math_max = math.min, math.max
@@ -87,6 +88,8 @@ end
 
 local module = {
 	history = {} :: {[number]: {[CompensatedEntity]: Matrix}},
+	stamps = {} :: {[number]: number},  -- exact (fractional) tick each snapshot was taken at
+	breaks = {} :: {[number]: IgnoreSet}, -- entities that teleported right before a snapshot
 	list = {},
 	max_time = 0.5,
 	max_ticks = Utils.toTicks(0.5),
@@ -101,6 +104,9 @@ local module = {
 module.ClearHistory = function(obj: CompensatedEntity)
 	for _, snapshot in pairs(module.history) do
 		snapshot[obj] = nil
+	end
+	for _, broken in pairs(module.breaks) do
+		broken[obj] = nil
 	end
 end
 
@@ -130,19 +136,10 @@ module.RestoreMatrix = function(matrix: Matrix)
 	end
 end
 
+-- Clamp a client-reported tick into the stored window.
 module.ValidateTick = function(clientTick: number): number
 	local serverTick = Utils.getTickcount()
-	local maxLag = module.max_ticks
-
-	-- todo: calculate lerpTime
-	local delay = (serverTick - clientTick) * 2
-	clientTick = clientTick - delay
-
-	if clientTick > serverTick or clientTick < (serverTick - maxLag) then
-		clientTick = serverTick
-	end
-
-	return clientTick
+	return math.clamp(clientTick, serverTick - module.max_ticks, serverTick)
 end
 
 module.GetPlayerMatrix = function(player: Player): Matrix?
@@ -169,13 +166,12 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 		return
 	end
 
-	if itself and obj:IsA("BasePart") and obj.CanQuery then
-		return {
-			[obj] = obj.CFrame
-		}
-	end
-
 	local result = {}
+
+	-- GetDescendants() does not include the object itself
+	if itself and obj:IsA("BasePart") and obj.CanQuery then
+		result[obj] = obj.CFrame
+	end
 
 	for _, part in obj:GetDescendants() do
 		if part:IsA("BasePart") and part.CanQuery then
@@ -235,7 +231,7 @@ module.ShowBacktrack = function(owner: Player, tick: number)
 			continue
 		end
 
-		local matrix = module.GetEntryAt(tick, player)
+		local matrix = module.SampleAt(tick, player)
 		if not matrix then
 			continue
 		end
@@ -251,6 +247,8 @@ module.ClearExpired = function()
 	for tick, _ in pairs(module.history) do
 		if tick < min_past_tick then
 			module.history[tick] = nil
+			module.stamps[tick] = nil
+			module.breaks[tick] = nil
 		end
 	end
 end
@@ -263,7 +261,7 @@ end
 
 -- Largest per-part positional delta between two snapshots. Returns the MAX (not
 -- the average): a single teleporting part must not be diluted by parts that
--- stayed put, otherwise the teleport guard can be trivially evaded.
+-- stayed put.
 module.GetMatrixShift = function(a: Matrix, b: Matrix, tolerance: number): number
 	local maxShift = 0
 
@@ -280,8 +278,77 @@ module.GetMatrixShift = function(a: Matrix, b: Matrix, tolerance: number): numbe
 	return maxShift
 end
 
+-- The two stored snapshots around `tick` and how far (0..1) `tick` lies between
+-- them. Ticks can be missing (Run() slower than tickrate), so search outwards.
+local function findBracket(tick: number): (number?, number?, number)
+	if tick ~= tick or math.abs(tick) == math.huge then
+		return nil, nil, 0
+	end
+
+	local lo: number?, hi: number? = nil, nil
+
+	local first = math.floor(tick + 0.5)
+	for t = first, first - module.max_ticks, -1 do
+		if module.history[t] and (module.stamps[t] or t) <= tick then
+			lo = t
+			break
+		end
+	end
+
+	first = math.ceil(tick - 0.5)
+	for t = first, first + module.max_ticks do
+		if module.history[t] and (module.stamps[t] or t) > tick then
+			hi = t
+			break
+		end
+	end
+
+	local alpha = 0
+	if lo and hi then
+		local a, b = module.stamps[lo] or lo, module.stamps[hi] or hi
+		alpha = (tick - a) / (b - a)
+	end
+
+	return lo, hi, alpha
+end
+
+-- Pose of `obj` inside a bracket. The nearest snapshot decides whether the entity
+-- (and each part) exists; poses are interpolated unless it teleported in between.
+local function sampleBracket(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): Matrix?
+	local a = if lo then module.history[lo][obj] else nil
+	local b = if hi then module.history[hi][obj] else nil
+
+	local useHi = lo == nil or (hi ~= nil and alpha >= 0.5)
+	local base = if useHi then b else a
+	local other = if useHi then a else b
+	if not base then
+		return nil
+	end
+
+	local broken = hi and module.breaks[hi]
+	if not other or (broken and broken[obj]) then
+		return table.clone(base)
+	end
+
+	local weight = if useHi then 1 - alpha else alpha
+	local result: Matrix = {}
+	for part, cf in pairs(base) do
+		local otherCF = other[part]
+		result[part] = if otherCF then cf:Lerp(otherCF, weight) else cf
+	end
+
+	return result
+end
+
+-- Interpolated Matrix of `obj` at `tick`; unlike GetEntryAt it works for ticks
+-- that have no snapshot of their own. Always returns a fresh table.
+module.SampleAt = function(tick: number, obj: CompensatedEntity): Matrix?
+	local lo, hi, alpha = findBracket(tick)
+	return sampleBracket(obj, lo, hi, alpha)
+end
+
 module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
-	local matrix = module.GetMatrix(obj)
+	local matrix = module.GetMatrix(obj, true)
 	if not matrix then
 		-- A player with no character yet, or dead, is a normal state, not an
 		-- error: skip this tick quietly and keep whatever history already exists
@@ -301,20 +368,31 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	end
 
 	if obj:IsA("Player") then
-		local prevRecord = module.GetEntryAt(tick - 1, obj)
-
-		-- only compare when we actually have a previous snapshot; otherwise
-		-- GetMatrixShift(nil, ...) would error on pairs(nil)
-		if prevRecord then
-			local shift = module.GetMatrixShift(prevRecord, curRecord :: Matrix, 0.1)
-
-			-- Teleport: discard the now-meaningless pre-teleport history so nobody
-			-- can backtrack a shot through the jump, but KEEP the current tick so
-			-- the player stays hittable at their new position right away.
-			if shift > module.teleported_distance then
-				module.ClearHistory(obj)
-				module.history[tick][obj] = matrix
+		-- the previous snapshot is not necessarily tick - 1
+		local prevRecord: Matrix? = nil
+		for t = tick - 1, tick - module.max_ticks, -1 do
+			if module.history[t] then
+				prevRecord = module.history[t][obj]
+				break
 			end
+		end
+
+		-- Teleport: mark a break so nothing is interpolated through the jump. Older
+		-- snapshots are kept and only the root counts; otherwise a client could wipe
+		-- its own history (and become unhittable) by flinging a single part around.
+		local from = prevRecord and module.GetReferencePosition(prevRecord)
+		local to = module.GetReferencePosition(matrix)
+		local jumped = from and to and (to - from).Magnitude > module.teleported_distance
+
+		local broken = module.breaks[tick]
+		if not broken then
+			broken = {}
+			module.breaks[tick] = broken
+		end
+		if jumped then
+			broken[obj] = true
+		else
+			broken[obj] = nil
 		end
 	end
 
@@ -322,13 +400,15 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 end
 
 module.Run = function()
-	local tick = Utils.getTickcount()
+	local now = workspace:GetServerTimeNow()
+	local tick = Utils.toTicks(now)
 
 	-- create the history bucket for this tick; RecordMatrix refuses to write
 	-- into a bucket that does not exist, so without this nothing is ever recorded
 	if not module.history[tick] then
 		module.history[tick] = {}
 	end
+	module.stamps[tick] = now * Utils.tickrate
 
 	for _, player in Players:GetPlayers() do
 		module.Backtrack(player, tick)
@@ -348,13 +428,23 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 	local closestHit: HitResult? = nil
 	local closestDist = math.huge
 
-	local tickdata = module.history[tick]
-	if not tickdata then
-		return closestHit
+	local lo, hi, alpha = findBracket(tick)
+
+	-- everything present in either snapshot
+	local candidates: IgnoreSet = {}
+	for _, t in { lo or hi, hi or lo } do
+		for obj in pairs(module.history[t]) do
+			candidates[obj] = true
+		end
 	end
 
-	for obj, matrix in pairs(tickdata) do
+	for obj in pairs(candidates) do
 		if skip[obj] then
+			continue
+		end
+
+		local matrix = sampleBracket(obj, lo, hi, alpha)
+		if not matrix then
 			continue
 		end
 
@@ -378,8 +468,8 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 
 					Position = origin + (dirUnit * dist),
 					Distance = dist,
-					-- shallow copy so callers can't mutate the live history snapshot
-					matrix = table.clone(matrix),
+					-- already a fresh table, so callers can't mutate the history
+					matrix = matrix,
 				}
 			end
 		end
@@ -453,10 +543,79 @@ module.IsBlocked = function(from: Vector3, to: Vector3, shooter: CompensatedEnti
 	return Workspace:Raycast(from, delta, params) ~= nil
 end
 
+-- True if the shooter's body can reach `origin` without crossing geometry. Checked
+-- from the root and the head, so a muzzle held over low cover is still accepted.
+-- Unlike IsBlocked, tracked entities (moving cover) do block here.
+local function canReach(matrix: Matrix, ref: Vector3, origin: Vector3, ignore: IgnoreSet?): boolean
+	local filter: {Instance} = {}
+	for _, p in Players:GetPlayers() do
+		if p.Character then
+			table.insert(filter, p.Character)
+		end
+	end
+	for obj in pairs(ignore or {}) do
+		table.insert(filter, obj :: Instance)
+	end
+	local effects = Workspace:FindFirstChild("Effects")
+	if effects then
+		table.insert(filter, effects)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = filter
+	params.IgnoreWater = true
+
+	if not Workspace:Raycast(ref, origin - ref, params) then
+		return true
+	end
+	for part, cf in pairs(matrix) do
+		if part.Name == "Head" then
+			return not Workspace:Raycast(cf.Position, origin - cf.Position, params)
+		end
+	end
+
+	return false
+end
+
+-- Is `origin` a place the shooter could have fired from? Shooters see themselves
+-- without delay, so compare with the live position first, then with the closest
+-- one since the rewound tick (never reaching back past a teleport).
+local function isOriginValid(player: Player, live: Matrix, liveRef: Vector3, origin: Vector3, tick: number, ignore: IgnoreSet?): boolean
+	local tolerance = module.origin_tolerance
+
+	if (origin - liveRef).Magnitude <= tolerance and canReach(live, liveRef, origin, ignore) then
+		return true
+	end
+
+	local best: Matrix?, bestRef: Vector3?, bestDist = nil, nil, tolerance
+	local newerRef = liveRef
+
+	for t = Utils.getTickcount(), math.floor(tick), -1 do
+		local matrix = module.GetEntryAt(t, player)
+		local ref = matrix and module.GetReferencePosition(matrix)
+		if not (matrix and ref) then
+			continue
+		end
+		if (newerRef - ref).Magnitude > module.teleported_distance then
+			break
+		end
+		newerRef = ref
+
+		local dist = (origin - ref).Magnitude
+		if dist <= bestDist then
+			best, bestRef, bestDist = matrix, ref, dist
+		end
+	end
+
+	return best ~= nil and bestRef ~= nil and canReach(best, bestRef, origin, ignore)
+end
+
 -- High-level, validated hit resolution. Prefer this over calling TraceBullet
 -- directly from a remote handler: it fixes the rewind amount server-side,
--- clamps a spoofed origin to the shooter's real position, caps range, and
--- rejects shots that have no line of sight through the static world.
+-- refuses shooters without a living character, clamps a spoofed origin to the
+-- shooter's real position, caps range, and rejects shots that have no line of
+-- sight through the static world.
 module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, opts: ResolveOptions?): ResolveResult
 	local options = opts or {}
 	local tick = module.ResolveTick(player)
@@ -466,6 +625,7 @@ module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, o
 		tick = tick,
 		originAdjusted = false,
 		rejectedByLOS = false,
+		invalidShooter = false,
 	}
 
 	if direction.Magnitude < 1e-4 then
@@ -473,14 +633,18 @@ module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, o
 	end
 	local dirUnit = direction.Unit
 
-	-- clamp a spoofed origin to where the shooter actually was at this tick
-	local shooterMatrix = module.GetEntryAt(tick, player) or module.GetMatrix(player)
-	if shooterMatrix then
-		local ref = module.GetReferencePosition(shooterMatrix)
-		if ref and (origin - ref).Magnitude > module.origin_tolerance then
-			origin = ref
-			result.originAdjusted = true
-		end
+	-- without a living character there is nothing to validate the origin against
+	local shooterMatrix = module.GetPlayerMatrix(player)
+	local ref = shooterMatrix and module.GetReferencePosition(shooterMatrix)
+	if not (shooterMatrix and ref) then
+		result.invalidShooter = true
+		return result
+	end
+
+	-- clamp a spoofed origin to where the shooter actually is
+	if not isOriginValid(player, shooterMatrix, ref, origin, tick, options.ignore) then
+		origin = ref
+		result.originAdjusted = true
 	end
 
 	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
