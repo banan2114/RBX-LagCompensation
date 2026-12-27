@@ -13,6 +13,9 @@ export type HitResult = {
 
 local math_min, math_max = math.min, math.max
 
+-- forward-declared so it is a module-local (not a global) yet visible everywhere below
+local warnf: (string, ...any) -> ()
+
 local Debris = game:GetService("Debris")
 local Players = game:GetService("Players")
 
@@ -27,7 +30,7 @@ local Utils = {
 	end
 
 	Utils.toTime = function(tick: number): number
-		return math.floor(tick / Utils.tickrate + 0.5)
+		return tick / Utils.tickrate
 	end
 
 	Utils.getTickcount = function(): number
@@ -39,8 +42,15 @@ local Utils = {
 		local ld = partCFrame:VectorToObjectSpace(rayDir)
 		local h = partSize * 0.5
 
-		local t0 = (-h - lp) / ld
-		local t1 = (h - lp) / ld
+		-- guard against division by zero for rays parallel to a slab axis:
+		-- a zero component would produce inf (ok) or 0/0 = NaN (breaks min/max)
+		local EPS = 1e-9
+		local invX = if math.abs(ld.X) > EPS then 1 / ld.X else math.huge
+		local invY = if math.abs(ld.Y) > EPS then 1 / ld.Y else math.huge
+		local invZ = if math.abs(ld.Z) > EPS then 1 / ld.Z else math.huge
+
+		local t0 = Vector3.new((-h.X - lp.X) * invX, (-h.Y - lp.Y) * invY, (-h.Z - lp.Z) * invZ)
+		local t1 = Vector3.new((h.X - lp.X) * invX, (h.Y - lp.Y) * invY, (h.Z - lp.Z) * invZ)
 
 		-- idk how stack works in luau, so this ok
 		local minX, maxX = math_min(t0.X, t1.X), math_max(t0.X, t1.X)
@@ -53,7 +63,7 @@ local Utils = {
 		return tMin <= tMax, tMin
 	end
 
-	function warnf(s: string, ...: any)
+	warnf = function(s: string, ...: any)
 		return warn(string.format(s, ...))
 	end
 end
@@ -203,7 +213,7 @@ module.ShowBacktrack = function(owner: Player, tick: number)
 			continue
 		end
 
-		local matrix = module.GetEntryAt(player, tick)
+		local matrix = module.GetEntryAt(tick, player)
 		if not matrix then
 			continue
 		end
@@ -268,11 +278,16 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 
 	if obj:IsA("Player") then
 		local prevRecord = module.GetEntryAt(tick - 1, obj)
-		local shift = module.GetMatrixShift(prevRecord, curRecord, 0.1)
 
-		-- got teleported, drop entity history
-		if shift > module.teleported_distance then
-			return module.DropEntity(obj)
+		-- only compare when we actually have a previous snapshot; otherwise
+		-- GetMatrixShift(nil, ...) would error on pairs(nil)
+		if prevRecord and type(curRecord) == "table" then
+			local shift = module.GetMatrixShift(prevRecord, curRecord :: Matrix, 0.1)
+
+			-- got teleported, drop entity history
+			if shift > module.teleported_distance then
+				return module.DropEntity(obj)
+			end
 		end
 	end
 
@@ -281,6 +296,12 @@ end
 
 module.Run = function()
 	local tick = Utils.getTickcount()
+
+	-- create the history bucket for this tick; RecordMatrix refuses to write
+	-- into a bucket that does not exist, so without this nothing is ever recorded
+	if not module.history[tick] then
+		module.history[tick] = {}
+	end
 
 	for _, player in Players:GetPlayers() do
 		module.Backtrack(player, tick)
@@ -293,11 +314,11 @@ module.Run = function()
 	module.ClearExpired()
 end
 
-module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number, ignore: {CompensatedEntity}?): HitResult
+module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number, ignore: {CompensatedEntity}?): HitResult?
 	ignore = ignore or {}
 
 	local dirUnit = direction.Unit
-	local closestHit = nil
+	local closestHit: HitResult? = nil
 	local closestDist = math.huge
 
 	local tickdata = module.history[tick]
@@ -315,7 +336,9 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 				continue
 			end
 
-			local hit, dist = Utils.IntersectRayWithOBB(origin, direction, CFrame, part.Size)
+			-- use dirUnit so `dist` comes back in studs, consistent with the
+			-- Position computed below (origin + dirUnit * dist)
+			local hit, dist = Utils.IntersectRayWithOBB(origin, dirUnit, CFrame, part.Size)
 			if not dist then
 				continue
 			end
