@@ -110,10 +110,7 @@ end
 end
 
 local module = {
-	history = {} :: {[number]: {[CompensatedEntity]: Matrix}},
-	stamps = {} :: {[number]: number},  -- exact (fractional) tick each snapshot was taken at
-	snapMeta = {} :: {[number]: {[CompensatedEntity]: SnapMeta}}, -- per-tick ref/head/bounding-sphere metadata, set in Backtrack
-	breaks = {} :: {[number]: IgnoreSet}, -- entities that teleported right before a snapshot
+	-- History lives in the ring-buffer buckets below, not module fields.
 	pingSmooth = {} :: {[Player]: number}, -- exponential moving average of GetNetworkPing, sampled in Run()
 	partCache = {} :: {[Instance]: {BasePart}}, -- descendant BaseParts per tracked root, rebuilt on change
 	partCacheConns = {} :: {[Instance]: {RBXScriptConnection}}, -- cache invalidation subscriptions per root
@@ -134,6 +131,83 @@ local module = {
 	interp_delay = 0.1,      -- seconds; client interpolation delay added to ping when rewinding
 	origin_tolerance = 12,   -- studs; max allowed gap between client origin and the shooter's rewound position
 }
+
+-- History storage: a ring buffer of per-tick buckets indexed by
+-- tick % capacity (small integer keys hit the array part of the table,
+-- unlike the large tick numbers themselves). Each bucket holds one
+-- EntitySnap per tracked entity: flat parallel arrays of parts and
+-- CFrames in part-cache order, plus the snapshot metadata
+-- (reference/head positions, bounding-sphere radiusSq) computed at
+-- record time. snapList mirrors snaps as an array so traces can
+-- iterate numerically; snaps gives O(1) lookup by entity.
+type EntitySnap = {
+	obj: CompensatedEntity,
+	parts: {BasePart},
+	cfs: {CFrame},
+	ref: Vector3?,
+	head: Vector3?,
+	radiusSq: number,
+}
+
+type Bucket = {
+	tick: number,
+	stamp: number,
+	snaps: {[CompensatedEntity]: EntitySnap},
+	snapList: {EntitySnap},
+	breaks: IgnoreSet, -- entities that teleported right before this snapshot
+}
+
+local EMPTY_TICK = -math.huge
+local buckets: {Bucket} = {}
+local bucketCap = 0
+
+local function ensureBucketCapacity()
+	local needed = module.max_ticks + 4
+	if bucketCap < needed then
+		-- Only when max_ticks grows after buckets exist (a late
+		-- Configure); previously recorded history is dropped then.
+		buckets = {}
+		bucketCap = needed
+	end
+end
+
+local function bucketAt(tick: number): Bucket?
+	if bucketCap == 0 then
+		return nil
+	end
+	local b = buckets[tick % bucketCap + 1]
+	if b and b.tick == tick then
+		return b
+	end
+	return nil
+end
+
+local function bucketForWrite(tick: number): Bucket
+	ensureBucketCapacity()
+	local slot = tick % bucketCap + 1
+	local b = buckets[slot]
+	if not b then
+		b = { tick = tick, stamp = tick, snaps = {}, snapList = {}, breaks = {} }
+		buckets[slot] = b
+	elseif b.tick ~= tick then
+		b.tick = tick
+		b.stamp = tick
+		b.snaps = {}
+		b.snapList = {}
+		b.breaks = {}
+	end
+	return b
+end
+
+-- Public Matrix dictionaries are materialized from a snapshot only at
+-- the API boundary (getters, SampleAt, hit results, GetEntryAt).
+local function materializeMatrix(snap: EntitySnap): Matrix
+	local result: Matrix = {}
+	for i = 1, #snap.parts do
+		result[snap.parts[i]] = snap.cfs[i]
+	end
+	return result
+end
 
 -- Player list + raycast filter/params caches. syncPlayers() polls
 -- Players:GetPlayers() (once per Run, as before) but keeps its own copy, so
@@ -363,16 +437,21 @@ local function isRecordable(part: BasePart): boolean
 end
 
 module.ClearHistory = function(obj: CompensatedEntity)
-	for _, snapshot in pairs(module.history) do
-		snapshot[obj] = nil
-	end
-	for _, broken in pairs(module.breaks) do
-		broken[obj] = nil
-	end
-	local metaBuckets = module.snapMeta
-	if metaBuckets then
-		for _, bucket in pairs(metaBuckets) do
-			bucket[obj] = nil
+	for i = 1, bucketCap do
+		local b = buckets[i]
+		if b and b.snaps[obj] then
+			b.snaps[obj] = nil
+			b.breaks[obj] = nil
+			-- Rebuild the enumeration list without the dropped entity so
+			-- its snapshot is not retained by the bucket.
+			local kept: {EntitySnap} = {}
+			for j = 1, #b.snapList do
+				local s = b.snapList[j]
+				if s.obj ~= obj then
+					kept[#kept + 1] = s
+				end
+			end
+			b.snapList = kept
 		end
 	end
 end
@@ -386,12 +465,12 @@ module.RemoveAdditionalEntity = function(obj: CompensatedEntity)
 end
 
 module.GetEntryAt = function(tick: number, obj: CompensatedEntity): Matrix?
-	local snapshot = module.history[tick]
-	if not snapshot then
-		return
+	local b = bucketAt(tick)
+	local snap = b and b.snaps[obj]
+	if not snap then
+		return nil
 	end
-
-	return snapshot[obj]
+	return materializeMatrix(snap)
 end
 
 module.RestoreMatrix = function(matrix: Matrix)
@@ -409,8 +488,8 @@ module.ValidateTick = function(clientTick: number): number
 	return math.clamp(clientTick, serverTick - module.max_ticks, serverTick)
 end
 
--- Scratch buffers for metadata collection while a matrix is built (builds
--- are sequential, never nested, so a single set is enough).
+-- Scratch buffers for metadata collection while a snapshot is built
+-- (builds are sequential, never nested, so a single set is enough).
 local metaPX: {number} = {}
 local metaPY: {number} = {}
 local metaPZ: {number} = {}
@@ -436,32 +515,79 @@ local function finishMeta(hrpPos: Vector3?, headPos: Vector3?, firstPos: Vector3
 	return { ref = ref, head = headPos, radiusSq = radiusSq }
 end
 
-local function buildPlayerMatrix(player: Player): (Matrix?, SnapMeta?)
+-- Metadata for a snapshot stored from a plain Matrix dictionary
+-- (RecordMatrix path): same reference priorities as the builders,
+-- computed from the arrays in one pass.
+local function metaFromArrays(obj: CompensatedEntity, parts: {BasePart}, cfs: {CFrame}): SnapMeta
+	local hrpPos: Vector3? = nil
+	local headPos: Vector3? = nil
+	local firstPos: Vector3? = nil
+	local ownPos: Vector3? = nil
+	local count = 0
+	local maxHalfDiagSq = 0
+
+	if obj:IsA("BasePart") then
+		for i = 1, #parts do
+			if parts[i] == obj then
+				ownPos = cfs[i].Position
+				break
+			end
+		end
+	end
+
+	for i = 1, #parts do
+		local part = parts[i]
+		local pos = cfs[i].Position
+		count += 1
+		metaPX[count] = pos.X
+		metaPY[count] = pos.Y
+		metaPZ[count] = pos.Z
+		if not firstPos then
+			firstPos = pos
+		end
+		if part.Name == "HumanoidRootPart" and not hrpPos then
+			hrpPos = pos
+		elseif part.Name == "Head" and not headPos then
+			headPos = pos
+		end
+		local sz = part.Size
+		local halfDiagSq = (sz.X * sz.X + sz.Y * sz.Y + sz.Z * sz.Z) * 0.25
+		if halfDiagSq > maxHalfDiagSq then
+			maxHalfDiagSq = halfDiagSq
+		end
+	end
+
+	return finishMeta(hrpPos, headPos, firstPos, ownPos, count, maxHalfDiagSq)
+end
+
+local function buildPlayerSnap(player: Player): EntitySnap?
 	local char = player.Character
 	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
 
 	if not (humanoid and humanoid.Health > 0) then
-		return nil, nil
+		return nil
 	end
 
-	local result: Matrix = {}
-	local hrpPos: Vector3? = nil
-	local headPos: Vector3? = nil
-	local firstPos: Vector3? = nil
-	local count = 0
-
-	local parts = getCachedParts(char)
+	local cachedParts = getCachedParts(char)
 	local info = module.partInfo and module.partInfo[char]
 	local hrpPart = info and info.hrp
 	local headPart = info and info.head
 	local maxHalfDiagSq = (info and info.maxHalfDiagSq) or 0
 
-	for _, part in ipairs(parts) do
+	local parts: {BasePart} = {}
+	local cfs: {CFrame} = {}
+	local hrpPos: Vector3? = nil
+	local headPos: Vector3? = nil
+	local firstPos: Vector3? = nil
+	local count = 0
+
+	for _, part in ipairs(cachedParts) do
 		if isRecordable(part) then
 			local cf = part.CFrame
-			result[part] = cf
 			local pos = cf.Position
 			count += 1
+			parts[count] = part
+			cfs[count] = cf
 			metaPX[count] = pos.X
 			metaPY[count] = pos.Y
 			metaPZ[count] = pos.Z
@@ -476,12 +602,13 @@ local function buildPlayerMatrix(player: Player): (Matrix?, SnapMeta?)
 		end
 	end
 
-	return result, finishMeta(hrpPos, headPos, firstPos, nil, count, maxHalfDiagSq)
+	local meta = finishMeta(hrpPos, headPos, firstPos, nil, count, maxHalfDiagSq)
+	return { obj = player, parts = parts, cfs = cfs, ref = meta.ref, head = meta.head, radiusSq = meta.radiusSq }
 end
 
-local function buildEntityMatrix(obj: CompensatedEntity, itself: boolean?): (Matrix?, SnapMeta?)
+local function buildEntitySnap(obj: CompensatedEntity, itself: boolean?): EntitySnap?
 	if not obj then
-		return nil, nil
+		return nil
 	end
 
 	-- Not parented into the game (destroyed, or despawned by unparenting):
@@ -489,10 +616,17 @@ local function buildEntityMatrix(obj: CompensatedEntity, itself: boolean?): (Mat
 	-- world to record. Returning nil lets Backtrack drop the entity;
 	-- re-register it after parenting it back in.
 	if not obj.Parent then
-		return nil, nil
+		return nil
 	end
 
-	local result: Matrix = {}
+	local cachedParts = getCachedParts(obj)
+	local info = module.partInfo and module.partInfo[obj]
+	local hrpPart = info and info.hrp
+	local headPart = info and info.head
+	local maxHalfDiagSq = (info and info.maxHalfDiagSq) or 0
+
+	local parts: {BasePart} = {}
+	local cfs: {CFrame} = {}
 	local hrpPos: Vector3? = nil
 	local headPos: Vector3? = nil
 	local firstPos: Vector3? = nil
@@ -503,10 +637,11 @@ local function buildEntityMatrix(obj: CompensatedEntity, itself: boolean?): (Mat
 	-- parent was destroyed (or never added to the game), so do not record it
 	if itself and obj:IsA("BasePart") and isRecordable(obj) then
 		local cf = obj.CFrame
-		result[obj] = cf
 		local pos = cf.Position
 		ownPos = pos
 		count += 1
+		parts[count] = obj
+		cfs[count] = cf
 		metaPX[count] = pos.X
 		metaPY[count] = pos.Y
 		metaPZ[count] = pos.Z
@@ -515,18 +650,13 @@ local function buildEntityMatrix(obj: CompensatedEntity, itself: boolean?): (Mat
 		end
 	end
 
-	local parts = getCachedParts(obj)
-	local info = module.partInfo and module.partInfo[obj]
-	local hrpPart = info and info.hrp
-	local headPart = info and info.head
-	local maxHalfDiagSq = (info and info.maxHalfDiagSq) or 0
-
-	for _, part in ipairs(parts) do
+	for _, part in ipairs(cachedParts) do
 		if part ~= obj and isRecordable(part) then
 			local cf = part.CFrame
-			result[part] = cf
 			local pos = cf.Position
 			count += 1
+			parts[count] = part
+			cfs[count] = cf
 			metaPX[count] = pos.X
 			metaPY[count] = pos.Y
 			metaPZ[count] = pos.Z
@@ -541,17 +671,24 @@ local function buildEntityMatrix(obj: CompensatedEntity, itself: boolean?): (Mat
 		end
 	end
 
-	return result, finishMeta(hrpPos, headPos, firstPos, ownPos, count, maxHalfDiagSq)
+	local meta = finishMeta(hrpPos, headPos, firstPos, ownPos, count, maxHalfDiagSq)
+	return { obj = obj, parts = parts, cfs = cfs, ref = meta.ref, head = meta.head, radiusSq = meta.radiusSq }
 end
 
 module.GetPlayerMatrix = function(player: Player): Matrix?
-	local matrix = buildPlayerMatrix(player)
-	return matrix
+	local snap = buildPlayerSnap(player)
+	if not snap then
+		return nil
+	end
+	return materializeMatrix(snap)
 end
 
 module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Matrix?
-	local matrix = buildEntityMatrix(obj, itself)
-	return matrix
+	local snap = buildEntitySnap(obj, itself)
+	if not snap then
+		return nil
+	end
+	return materializeMatrix(snap)
 end
 
 module.GetMatrix = function(obj: CompensatedEntity, itself: boolean?): Matrix?
@@ -562,20 +699,30 @@ module.GetMatrix = function(obj: CompensatedEntity, itself: boolean?): Matrix?
 	end
 end
 
-
 module.RecordMatrix = function(obj: CompensatedEntity, tick: number, matrix: Matrix): boolean | Matrix
 	if not (obj and tick and matrix) then
 		return false
 	end
 
-	if not module.history[tick] then
-		warnf("RecordMatrix missing history bucket tick=%d obj=%s historySize=%d", tick, obj.Name, table.count(module.history))
+	local bucket = bucketAt(tick)
+	if not bucket then
+		warnf("RecordMatrix missing history bucket tick=%d obj=%s", tick, obj.Name)
 		return false
 	end
 
-	module.history[tick][obj] = matrix
+	local parts: {BasePart} = {}
+	local cfs: {CFrame} = {}
+	for part, cf in pairs(matrix) do
+		parts[#parts + 1] = part
+		cfs[#cfs + 1] = cf
+	end
 
-	return module.history[tick][obj]
+	local meta = metaFromArrays(obj, parts, cfs)
+	local snap: EntitySnap = { obj = obj, parts = parts, cfs = cfs, ref = meta.ref, head = meta.head, radiusSq = meta.radiusSq }
+	bucket.snaps[obj] = snap
+	bucket.snapList[#bucket.snapList + 1] = snap
+
+	return matrix
 end
 
 module.DrawMatrix = function(matrix: Matrix)
@@ -620,17 +767,18 @@ module.ShowBacktrack = function(owner: Player, tick: number)
 end
 
 module.ClearExpired = function()
-	local max_ticks = module.max_ticks
-	local min_past_tick = Utils.getTickcount() - max_ticks
+	if bucketCap == 0 then
+		return
+	end
 
-	for tick, _ in pairs(module.history) do
-		if tick < min_past_tick then
-			module.history[tick] = nil
-			module.stamps[tick] = nil
-			module.breaks[tick] = nil
-			if module.snapMeta then
-				module.snapMeta[tick] = nil
-			end
+	local minPastTick = Utils.getTickcount() - module.max_ticks
+	for i = 1, bucketCap do
+		local b = buckets[i]
+		if b and b.tick ~= EMPTY_TICK and b.tick < minPastTick then
+			b.tick = EMPTY_TICK
+			b.snaps = {}
+			b.snapList = {}
+			b.breaks = {}
 		end
 	end
 end
@@ -668,27 +816,32 @@ local function findBracket(tick: number): (number?, number?, number)
 	end
 
 	local lo: number?, hi: number? = nil, nil
+	local loStamp = 0
+	local hiStamp = 0
 
 	local first = math.floor(tick + 0.5)
 	for t = first, first - module.max_ticks, -1 do
-		if module.history[t] and (module.stamps[t] or t) <= tick then
+		local b = bucketAt(t)
+		if b and b.stamp <= tick then
 			lo = t
+			loStamp = b.stamp
 			break
 		end
 	end
 
 	first = math.ceil(tick - 0.5)
 	for t = first, first + module.max_ticks do
-		if module.history[t] and (module.stamps[t] or t) > tick then
+		local b = bucketAt(t)
+		if b and b.stamp > tick then
 			hi = t
+			hiStamp = b.stamp
 			break
 		end
 	end
 
 	local alpha = 0
 	if lo and hi then
-		local a, b = module.stamps[lo] or lo, module.stamps[hi] or hi
-		alpha = (tick - a) / (b - a)
+		alpha = (tick - loStamp) / (hiStamp - loStamp)
 	end
 
 	return lo, hi, alpha
@@ -698,25 +851,49 @@ end
 -- (and each part) exists; poses are interpolated unless it teleported in between.
 -- Returns the nearest snapshot (`base`), the other one (`other`, nil when the
 -- pose must not be interpolated) and the weight towards `other`.
-local function bracketFor(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): (Matrix?, Matrix?, number, number?, number?)
-	local a = if lo then module.history[lo][obj] else nil
-	local b = if hi then module.history[hi][obj] else nil
+local function bracketFor(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): (EntitySnap?, EntitySnap?, number, number?, number?)
+	local loBucket = lo and bucketAt(lo)
+	local hiBucket = hi and bucketAt(hi)
+	local a = loBucket and loBucket.snaps[obj]
+	local b = hiBucket and hiBucket.snaps[obj]
 
 	local useHi = lo == nil or (hi ~= nil and alpha >= 0.5)
 	local base = if useHi then b else a
 	local other = if useHi then a else b
 
-	local broken = hi and module.breaks[hi]
-	if not other or (broken and broken[obj]) then
+	if not other or (hiBucket and hiBucket.breaks[obj]) then
 		other = nil
 	end
 
 	local weight = if useHi then 1 - alpha else alpha
-
 	local baseTick = if useHi then hi else lo
 	local otherTick = if useHi then lo else hi
 
 	return base, other, weight, baseTick, otherTick
+end
+
+-- Pair base/other snapshot CFrames by part. The common case (same recorded
+-- parts in the same order) zips by index with no allocation; otherwise a
+-- temporary part->CFrame map for the other snapshot is built once.
+local function pairOther(base: EntitySnap, other: EntitySnap): ({CFrame}?, {[BasePart]: CFrame}?)
+	if #base.parts == #other.parts then
+		local same = true
+		for i = 1, #base.parts do
+			if base.parts[i] ~= other.parts[i] then
+				same = false
+				break
+			end
+		end
+		if same then
+			return other.cfs, nil
+		end
+	end
+
+	local byPart: {[BasePart]: CFrame} = {}
+	for i = 1, #other.parts do
+		byPart[other.parts[i]] = other.cfs[i]
+	end
+	return nil, byPart
 end
 
 local function sampleBracket(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): Matrix?
@@ -725,13 +902,24 @@ local function sampleBracket(obj: CompensatedEntity, lo: number?, hi: number?, a
 		return nil
 	end
 
+	local result: Matrix = {}
 	if not other then
-		return table.clone(base)
+		for i = 1, #base.parts do
+			result[base.parts[i]] = base.cfs[i]
+		end
+		return result
 	end
 
-	local result: Matrix = {}
-	for part, cf in pairs(base) do
-		local otherCF = other[part]
+	local zipped, byPart = pairOther(base, other)
+	for i = 1, #base.parts do
+		local part = base.parts[i]
+		local cf = base.cfs[i]
+		local otherCF: CFrame? = nil
+		if byPart then
+			otherCF = byPart[part]
+		elseif zipped then
+			otherCF = zipped[i]
+		end
 		result[part] = if otherCF then cf:Lerp(otherCF, weight) else cf
 	end
 
@@ -745,96 +933,15 @@ module.SampleAt = function(tick: number, obj: CompensatedEntity): Matrix?
 	return sampleBracket(obj, lo, hi, alpha)
 end
 
--- Per-snapshot metadata computed once at record time: the reference and
--- head positions used by teleport/origin checks, and a bounding-sphere
--- radius (around the reference) covering every recorded part. Traces and
--- origin validation then avoid rescanning matrices and comparing part
--- names on every shot.
-local function computeMeta(obj: CompensatedEntity, matrix: Matrix): SnapMeta
-	local hrpPos: Vector3? = nil
-	local headPos: Vector3? = nil
-	local firstPos: Vector3? = nil
-	local ownPos: Vector3? = nil
-	local count = 0
-	local maxHalfDiagSq = 0
-
-	if obj:IsA("BasePart") then
-		local own = matrix[obj]
-		if own then
-			ownPos = own.Position
-		end
-	end
-
-	for part, cf in pairs(matrix) do
-		local pos = cf.Position
-		count += 1
-		metaPX[count] = pos.X
-		metaPY[count] = pos.Y
-		metaPZ[count] = pos.Z
-		local sz = part.Size
-		local halfDiagSq = (sz.X * sz.X + sz.Y * sz.Y + sz.Z * sz.Z) * 0.25
-		if halfDiagSq > maxHalfDiagSq then
-			maxHalfDiagSq = halfDiagSq
-		end
-		if not firstPos then
-			firstPos = pos
-		end
-		if part.Name == "HumanoidRootPart" and not hrpPos then
-			hrpPos = pos
-		elseif part.Name == "Head" and not headPos then
-			headPos = pos
-		end
-	end
-
-	return finishMeta(hrpPos, headPos, firstPos, ownPos, count, maxHalfDiagSq)
-end
-
-local function metaAt(tick: number, obj: CompensatedEntity, matrix: Matrix?): SnapMeta?
-	local buckets = module.snapMeta
-	local bucket = buckets and buckets[tick]
-	local meta = bucket and bucket[obj]
-	if meta then
-		return meta
-	end
-	-- Entries recorded directly via RecordMatrix carry no metadata;
-	-- derive it on the fly (same result, just not cached).
-	if matrix then
-		return computeMeta(obj, matrix)
-	end
-	return nil
-end
-
-local function matrixHead(matrix: Matrix): Vector3?
-	for part, cf in pairs(matrix) do
-		if part.Name == "Head" then
-			return cf.Position
-		end
-	end
-	return nil
-end
-
--- Anchor point for teleport detection: the part itself for BasePart entities,
--- otherwise the usual root/head reference position.
-local function entityReference(obj: CompensatedEntity, matrix: Matrix): Vector3?
-	if obj:IsA("BasePart") then
-		local own = matrix[obj]
-		if own then
-			return own.Position
-		end
-	end
-
-	return module.GetReferencePosition(matrix)
-end
-
 module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
-	local matrix: Matrix?
-	local meta: SnapMeta?
+	local snap: EntitySnap? = nil
 	if obj:IsA("Player") then
-		matrix, meta = buildPlayerMatrix(obj)
+		snap = buildPlayerSnap(obj)
 	else
-		matrix, meta = buildEntityMatrix(obj, true)
+		snap = buildEntitySnap(obj, true)
 	end
-	if not matrix then
+
+	if not snap then
 		-- A player with no character yet, or dead, is a normal state, not an
 		-- error: skip this tick quietly and keep whatever history already exists
 		-- (so a shot aimed at a still-valid past tick can still resolve). Only a
@@ -845,33 +952,16 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 		return module.DropEntity(obj)
 	end
 
-	local curRecord = module.RecordMatrix(obj, tick, matrix)
-
-	if not curRecord or type(curRecord) ~= "table" then
-		warnf("failed to record matrix for %s at %s tick", obj.Name, tick)
-		return module.DropEntity(obj)
-	end
-
-	if not meta then
-		meta = computeMeta(obj, matrix)
-	end
-	if not module.snapMeta then
-		module.snapMeta = {}
-	end
-	local metaBucket = module.snapMeta[tick]
-	if not metaBucket then
-		metaBucket = {}
-		module.snapMeta[tick] = metaBucket
-	end
-	metaBucket[obj] = meta
+	local bucket = bucketForWrite(tick)
+	bucket.snaps[obj] = snap
+	bucket.snapList[#bucket.snapList + 1] = snap
 
 	-- the previous snapshot is not necessarily tick - 1
-	local prevRecord: Matrix? = nil
-	local prevTick: number? = nil
+	local prevSnap: EntitySnap? = nil
 	for t = tick - 1, tick - module.max_ticks, -1 do
-		if module.history[t] then
-			prevRecord = module.history[t][obj]
-			prevTick = t
+		local pb = bucketAt(t)
+		if pb then
+			prevSnap = pb.snaps[obj]
 			break
 		end
 	end
@@ -879,12 +969,8 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	-- Teleport: mark a break so nothing is interpolated through the jump. Older
 	-- snapshots are kept and only the reference point counts; otherwise a client
 	-- could wipe its own history (and become unhittable) by flinging a part around.
-	local from: Vector3? = nil
-	if prevRecord then
-		local prevMeta = prevTick and module.snapMeta[prevTick] and module.snapMeta[prevTick][obj]
-		from = (prevMeta and prevMeta.ref) or entityReference(obj, prevRecord)
-	end
-	local to = meta.ref
+	local from = prevSnap and prevSnap.ref
+	local to = snap.ref
 	local jumped = false
 	if from and to then
 		local jx = to.X - from.X
@@ -894,15 +980,10 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 		jumped = jx * jx + jy * jy + jz * jz > td * td
 	end
 
-	local broken = module.breaks[tick]
-	if not broken then
-		broken = {}
-		module.breaks[tick] = broken
-	end
 	if jumped then
-		broken[obj] = true
+		bucket.breaks[obj] = true
 	else
-		broken[obj] = nil
+		bucket.breaks[obj] = nil
 	end
 
 	return true
@@ -944,10 +1025,8 @@ module.Run = function()
 
 	-- create the history bucket for this tick; RecordMatrix refuses to write
 	-- into a bucket that does not exist, so without this nothing is ever recorded
-	if not module.history[tick] then
-		module.history[tick] = {}
-	end
-	module.stamps[tick] = now * Utils.tickrate
+	local bucket = bucketForWrite(tick)
+	bucket.stamp = now * Utils.tickrate
 
 	local pingDt = if lastSampleNow then now - lastSampleNow else 0
 
@@ -970,8 +1049,8 @@ local EMPTY_SKIP: IgnoreSet = {}
 
 type Survivor = {
 	obj: CompensatedEntity,
-	base: Matrix,
-	other: Matrix?,
+	base: EntitySnap,
+	other: EntitySnap?,
 	weight: number,
 	proj: number,
 	radius: number,
@@ -1001,9 +1080,10 @@ local function traceAt(origin: Vector3, dirUnit: Vector3, lo: number?, hi: numbe
 	local entityCount = 0
 	for step = 1, 2 do
 		local t = if step == 1 then (lo or hi) else (hi or lo)
-		local bucket = t and module.history[t]
+		local bucket = t and bucketAt(t)
 		if bucket then
-			for obj in pairs(bucket) do
+			for i = 1, #bucket.snapList do
+				local obj = bucket.snapList[i].obj
 				if seenMark[obj] ~= epoch then
 					seenMark[obj] = epoch
 					entityCount += 1
@@ -1020,14 +1100,8 @@ local function traceAt(origin: Vector3, dirUnit: Vector3, lo: number?, hi: numbe
 			continue
 		end
 
-		local base, other, weight, baseTick, otherTick = bracketFor(obj, lo, hi, alpha)
-		if not base then
-			continue
-		end
-
-		local baseMeta = baseTick and metaAt(baseTick, obj, base)
-		local otherMeta = if other and otherTick then metaAt(otherTick, obj, other) else nil
-		if not (baseMeta and baseMeta.ref) then
+		local base, other, weight = bracketFor(obj, lo, hi, alpha)
+		if not base or not base.ref then
 			continue
 		end
 
@@ -1035,13 +1109,13 @@ local function traceAt(origin: Vector3, dirUnit: Vector3, lo: number?, hi: numbe
 		-- other snapshot's sphere is folded in by expanding the radius by
 		-- the centre displacement, which covers interpolated poses and
 		-- parts that exist in only one of the two snapshots.
-		local centerRef = baseMeta.ref
-		local radius = math_sqrt(baseMeta.radiusSq)
-		if other and otherMeta and otherMeta.ref then
-			local dx = otherMeta.ref.X - centerRef.X
-			local dy = otherMeta.ref.Y - centerRef.Y
-			local dz = otherMeta.ref.Z - centerRef.Z
-			local expanded = math_sqrt(otherMeta.radiusSq) + math_sqrt(dx * dx + dy * dy + dz * dz)
+		local centerRef = base.ref
+		local radius = math_sqrt(base.radiusSq)
+		if other and other.ref then
+			local dx = other.ref.X - centerRef.X
+			local dy = other.ref.Y - centerRef.Y
+			local dz = other.ref.Z - centerRef.Z
+			local expanded = math_sqrt(other.radiusSq) + math_sqrt(dx * dx + dy * dy + dz * dz)
 			if expanded > radius then
 				radius = expanded
 			end
@@ -1085,8 +1159,22 @@ local function traceAt(origin: Vector3, dirUnit: Vector3, lo: number?, hi: numbe
 			continue
 		end
 
-		for part, cf in pairs(s.base) do
-			local otherCF = s.other and s.other[part]
+		local zipped: {CFrame}? = nil
+		local byPart: {[BasePart]: CFrame}? = nil
+		if s.other then
+			zipped, byPart = pairOther(s.base, s.other)
+		end
+
+		for i = 1, #s.base.parts do
+			local part = s.base.parts[i]
+			local cf = s.base.cfs[i]
+			local otherCF: CFrame? = nil
+			if byPart then
+				otherCF = byPart[part]
+			elseif zipped then
+				otherCF = zipped[i]
+			end
+
 			local cpos = cf.Position
 
 			-- Per-part broadphase with scalar math (no temporary vectors,
@@ -1261,19 +1349,9 @@ local function isOriginValid(player: Player, liveRef: Vector3, liveHead: Vector3
 	local teleportSq = module.teleported_distance * module.teleported_distance
 
 	for t = Utils.getTickcount(), math.floor(tick), -1 do
-		local ref: Vector3? = nil
-		local headPos: Vector3? = nil
-		local metaBucket = module.snapMeta and module.snapMeta[t]
-		local meta = metaBucket and metaBucket[player]
-		if meta then
-			ref, headPos = meta.ref, meta.head
-		else
-			local matrix = module.GetEntryAt(t, player)
-			if matrix then
-				ref = module.GetReferencePosition(matrix)
-				headPos = matrixHead(matrix)
-			end
-		end
+		local bucket = bucketAt(t)
+		local snap = bucket and bucket.snaps[player]
+		local ref = snap and snap.ref
 		if not ref then
 			continue
 		end
@@ -1290,7 +1368,7 @@ local function isOriginValid(player: Player, liveRef: Vector3, liveHead: Vector3
 		local oz = origin.Z - ref.Z
 		local distSq = ox * ox + oy * oy + oz * oz
 		if distSq <= bestDistSq then
-			bestRef, bestHead, bestDistSq = ref, headPos, distSq
+			bestRef, bestHead, bestDistSq = ref, snap.head, distSq
 		end
 	end
 

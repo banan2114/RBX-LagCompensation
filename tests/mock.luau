@@ -67,5 +67,5 @@ local function player(name,pos,ping) local p=new("Player",name,nil) p.ping=ping 
   local ch=new("Model",name,wsroot) p.Character=ch local h=new("Humanoid","Humanoid",ch) h.Health=100
   part("HumanoidRootPart",ch,pos) part("Head",ch,pos+V.n(0,1.5,0),V.n(1,1,1)) table.insert(PLAYERS,p) return p end
 local function moveto(p,pos) for _,k in p.Character.kids do if k.Name=="HumanoidRootPart" then k.CFrame=cf(pos) elseif k.Name=="Head" then k.CFrame=cf(pos+V.n(0,1.5,0)) end end end
-local function reset(m) m.history={} m.list={} table.clear(PLAYERS) table.clear(WALLS) end
+local function reset(m) m.list={} table.clear(PLAYERS) table.clear(WALLS) end
 local function run(m,n,hz,f) for i=1,n do NOW+=1/hz if f then f(i) end m.Run() end end

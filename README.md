@@ -6,7 +6,7 @@ The server records a per-tick history of every tracked instance's part CFrames. 
 
 ## How it works
 
-1. `Run()` is called every server step. It snapshots the CFrames of all players' query-able parts (plus any additional tracked entities) into `history[tick]`, and drops snapshots older than the configured history window (see Configuration).
+1. `Run()` is called every server step. It snapshots the CFrames of all players' query-able parts (plus any additional tracked entities) into a ring buffer of per-tick snapshots, dropping those older than the configured history window (see Configuration).
 2. The client sends only the ray. `Resolve` works out the rewind tick from the server's own ping measurement.
 3. The two snapshots around that tick are interpolated and the ray is tested against the resulting hitboxes.
 

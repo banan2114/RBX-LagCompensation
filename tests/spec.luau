@@ -4,7 +4,7 @@ local failed = 0
 
 local function test(name, fn)
 	reset(M)
-	M.stamps, M.breaks, M.pingSmooth, M.snapMeta = {}, {}, {}, {}
+	M.pingSmooth = {}
 	M.partCache, M.partCacheConns = {}, {}
 	M.partInfo = {}
 	local ok, err = pcall(fn)
@@ -312,13 +312,16 @@ test("Configure and originTolerance are clamped to sane bounds", function()
 	assert(wide.originAdjusted, "tolerance override clamped to 128 < 200, so origin snaps")
 end)
 
-test("entries recorded without metadata still trace (fallback)", function()
+test("entries recorded via RecordMatrix still trace (fallback)", function()
 	local sh = player("S", ORIGIN)
 	local t = player("T", V.n(0, 0, 50))
 	run(M, 30, 64)
-	M.snapMeta = {} -- entries recorded without Backtrack metadata must still trace
+	local tick = M.ValidateTick(math.huge)
+	local matrix = M.GetPlayerMatrix(t)
+	assert(matrix ~= nil, "live matrix expected")
+	assert(M.RecordMatrix(t, tick, matrix), "manual record into a live bucket should succeed")
 	local res = M.Resolve(sh, ORIGIN, FWD)
-	assert(res.hit and res.hit.Instance == t, "fallback metadata should still hit")
+	assert(res.hit and res.hit.Instance == t, "manual entry should still hit")
 end)
 
 test("PlayerRemoving clears per-player state", function()
@@ -335,13 +338,12 @@ test("ValidateTick clamps", function()
 end)
 
 test("history does not grow", function()
-	player("T", ORIGIN)
+	local t = player("T", ORIGIN)
+	run(M, 100, 60)
+	local recent = M.ValidateTick(math.huge)
 	run(M, 1000, 60)
-	for _, t in { M.history, M.stamps, M.breaks } do
-		local n = 0
-		for _ in t do n += 1 end
-		assert(n <= M.max_ticks + 1, n)
-	end
+	assert(M.GetEntryAt(recent, t) == nil, "snapshots older than the window should be expired")
+	assert(M.GetEntryAt(M.ValidateTick(math.huge), t) ~= nil, "recent snapshot should still exist")
 end)
 
 if failed > 0 then error(failed .. " test(s) failed") end
