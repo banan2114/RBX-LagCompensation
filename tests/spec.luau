@@ -4,7 +4,9 @@ local failed = 0
 
 local function test(name, fn)
 	reset(M)
-	M.stamps, M.breaks, M.pingSmooth = {}, {}, {}
+	M.pingSmooth = {}
+	M.partCache, M.partCacheConns = {}, {}
+	M.partInfo = {}
 	local ok, err = pcall(fn)
 	if not ok then failed += 1 end
 	print((if ok then "ok    " else "FAIL  ") .. name .. (if ok then "" else "  -> " .. tostring(err)))
@@ -270,6 +272,65 @@ test("ResolveTick smooths ping spikes and returns fractional ticks", function()
 	assert(math.abs(settled - (NOW * 64 - (0.4 + M.interp_delay) * 64)) < 2, "smoothed ping should converge to the new level")
 end)
 
+test("part cache picks up parts added after the first snapshot", function()
+	local sh = player("S", ORIGIN)
+	local t = player("T", V.n(0, 0, 50))
+	run(M, 30, 64)
+	assert(M.partCache[t.Character] ~= nil, "cache should be built")
+	local acc = part("Handle", t.Character, V.n(0, 0, 25)) -- fires DescendantAdded in the mock
+	assert(M.partCache[t.Character] == nil, "adding a descendant must invalidate the cache")
+	run(M, 64, 64)
+	local res = M.Resolve(sh, ORIGIN, FWD)
+	assert(res.hit and res.hit.matrix[acc], "newly added part should be recorded")
+	acc:Destroy() -- fires DescendantRemoving on the character in the mock
+	assert(M.partCache[t.Character] == nil, "removing a descendant must invalidate the cache")
+end)
+
+test("Resolve refuses malformed vectors instead of erroring", function()
+	local sh = player("S", ORIGIN)
+	player("T", V.n(0, 0, 50))
+	run(M, 30, 64)
+	assert(not M.Resolve(sh, "oops", FWD).hit, "string origin")
+	assert(not M.Resolve(sh, ORIGIN, V.n(0 / 0, 0, 0)).hit, "NaN direction")
+	assert(not M.Resolve(sh, V.n(0, 0, math.huge), FWD).hit, "infinite origin")
+	local many = M.ResolveMany(sh, ORIGIN, {FWD, "bad"})
+	assert(many[1].hit and not many[2].hit, "ResolveMany per-pellet guard")
+	local badOrigin = M.ResolveMany(sh, "bad", {FWD})
+	assert(not badOrigin[1].hit and not badOrigin[1].invalidShooter, "malformed origin is not an invalid shooter")
+end)
+
+test("Configure and originTolerance are clamped to sane bounds", function()
+	local sh = player("S", ORIGIN)
+	player("T", V.n(0, 0, 250))
+	M.Configure({tickrate = 100000, historySeconds = 100})
+	local tickrate, maxTicks = M.tickrate, M.max_ticks
+	M.Configure({tickrate = 64, historySeconds = 0.5})
+	run(M, 30, 64)
+	local wide = M.Resolve(sh, V.n(0, 0, 200), FWD, {originTolerance = 100000})
+	assert(tickrate == 240, "tickrate clamped, got " .. tostring(tickrate))
+	assert(maxTicks == 480, "history clamped to 2s at 240Hz, got " .. tostring(maxTicks))
+	assert(wide.originAdjusted, "tolerance override clamped to 128 < 200, so origin snaps")
+end)
+
+test("entries recorded via RecordMatrix still trace (fallback)", function()
+	local sh = player("S", ORIGIN)
+	local t = player("T", V.n(0, 0, 50))
+	run(M, 30, 64)
+	local tick = M.ValidateTick(math.huge)
+	local matrix = M.GetPlayerMatrix(t)
+	assert(matrix ~= nil, "live matrix expected")
+	assert(M.RecordMatrix(t, tick, matrix), "manual record into a live bucket should succeed")
+	local res = M.Resolve(sh, ORIGIN, FWD)
+	assert(res.hit and res.hit.Instance == t, "manual entry should still hit")
+end)
+
+test("PlayerRemoving clears per-player state", function()
+	local p = player("S", ORIGIN)
+	M.pingSmooth[p] = 0.5
+	PS.PlayerRemoving:Fire(p)
+	assert(M.pingSmooth[p] == nil, "pingSmooth entry should be cleared on leave")
+end)
+
 test("ValidateTick clamps", function()
 	local now = math.floor(NOW * 64 + 0.5)
 	for _, lag in { 0, 3, 11, 32 } do assert(M.ValidateTick(now - lag) == now - lag) end
@@ -277,13 +338,12 @@ test("ValidateTick clamps", function()
 end)
 
 test("history does not grow", function()
-	player("T", ORIGIN)
+	local t = player("T", ORIGIN)
+	run(M, 100, 60)
+	local recent = M.ValidateTick(math.huge)
 	run(M, 1000, 60)
-	for _, t in { M.history, M.stamps, M.breaks } do
-		local n = 0
-		for _ in t do n += 1 end
-		assert(n <= M.max_ticks + 1, n)
-	end
+	assert(M.GetEntryAt(recent, t) == nil, "snapshots older than the window should be expired")
+	assert(M.GetEntryAt(M.ValidateTick(math.huge), t) ~= nil, "recent snapshot should still exist")
 end)
 
 if failed > 0 then error(failed .. " test(s) failed") end
