@@ -97,7 +97,7 @@ LagComp.RemoveAdditionalEntity(npcModel)
 ### Types
 
 ```lua
-type CompensatedEntity = Player | BasePart
+type CompensatedEntity = Player | BasePart | Model
 type Matrix = { [BasePart]: CFrame }
 
 type HitResult = {
@@ -117,7 +117,7 @@ Set these fields on the returned module before use:
 | --- | --- | --- |
 | `max_time` | `0.5` | Seconds of history to keep. |
 | `max_ticks` | `toTicks(0.5)` | History window in ticks; keep in sync with `max_time`. |
-| `teleported_distance` | `64` | If a player's root moves farther than this between two snapshots, it counts as a teleport: nothing is interpolated through the jump. Older snapshots are kept. |
+| `teleported_distance` | `64` | If a tracked entity's reference point (root for players, the part itself for BasePart entities) moves farther than this between two snapshots, it counts as a teleport: nothing is interpolated through the jump. Older snapshots are kept. |
 | `max_range` | `1000` | Studs; hard cap on `Resolve` trace distance. |
 | `interp_delay` | `0.1` | Seconds of client interpolation delay added to ping when `Resolve` picks the rewind tick. |
 | `origin_tolerance` | `12` | Studs; `origin` must be this close to where the shooter is, or recently was, with a clear path from their body. Otherwise `Resolve` snaps it to their current position. |

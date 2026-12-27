@@ -1,6 +1,6 @@
 --!strict
 
-export type CompensatedEntity = Player | BasePart
+export type CompensatedEntity = Player | BasePart | Model
 export type Matrix = {[BasePart]: CFrame}
 
 export type HitResult = {
@@ -168,15 +168,21 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 
 	local result = {}
 
-	-- GetDescendants() does not include the object itself
-	if itself and obj:IsA("BasePart") and obj.CanQuery then
+	-- GetDescendants() does not include the object itself; a part without a
+	-- parent was destroyed (or never added to the game), so do not record it
+	if itself and obj.Parent and obj:IsA("BasePart") and obj.CanQuery then
 		result[obj] = obj.CFrame
 	end
 
 	for _, part in obj:GetDescendants() do
-		if part:IsA("BasePart") and part.CanQuery then
+		if part:IsA("BasePart") and part.CanQuery and part.Parent then
 			result[part] = part.CFrame
 		end
+	end
+
+	-- nothing left to record (e.g. the entity was destroyed): let Backtrack drop it
+	if not obj.Parent and next(result) == nil then
+		return
 	end
 
 	return result
@@ -206,6 +212,11 @@ module.RecordMatrix = function(obj: CompensatedEntity, tick: number, matrix: Mat
 end
 
 module.DrawMatrix = function(matrix: Matrix)
+	local effects = Workspace:FindFirstChild("Effects")
+	if not effects then
+		return
+	end
+
 	for part, CFrame in matrix do
 		if part and part.Parent then
 			local clone = Instance.new("Part")
@@ -218,7 +229,7 @@ module.DrawMatrix = function(matrix: Matrix)
 			clone.Transparency = DEBUG_TRANSPARENCY
 			clone.Color = DEBUG_COLOR
 			clone.Material = Enum.Material.SmoothPlastic
-			clone.Parent = workspace.Effects
+			clone.Parent = effects
 
 			Debris:AddItem(clone, module.max_time)
 		end
@@ -314,23 +325,36 @@ end
 
 -- Pose of `obj` inside a bracket. The nearest snapshot decides whether the entity
 -- (and each part) exists; poses are interpolated unless it teleported in between.
-local function sampleBracket(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): Matrix?
+-- Returns the nearest snapshot (`base`), the other one (`other`, nil when the
+-- pose must not be interpolated) and the weight towards `other`.
+local function bracketFor(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): (Matrix?, Matrix?, number)
 	local a = if lo then module.history[lo][obj] else nil
 	local b = if hi then module.history[hi][obj] else nil
 
 	local useHi = lo == nil or (hi ~= nil and alpha >= 0.5)
 	local base = if useHi then b else a
 	local other = if useHi then a else b
+
+	local broken = hi and module.breaks[hi]
+	if not other or (broken and broken[obj]) then
+		other = nil
+	end
+
+	local weight = if useHi then 1 - alpha else alpha
+
+	return base, other, weight
+end
+
+local function sampleBracket(obj: CompensatedEntity, lo: number?, hi: number?, alpha: number): Matrix?
+	local base, other, weight = bracketFor(obj, lo, hi, alpha)
 	if not base then
 		return nil
 	end
 
-	local broken = hi and module.breaks[hi]
-	if not other or (broken and broken[obj]) then
+	if not other then
 		return table.clone(base)
 	end
 
-	local weight = if useHi then 1 - alpha else alpha
 	local result: Matrix = {}
 	for part, cf in pairs(base) do
 		local otherCF = other[part]
@@ -345,6 +369,19 @@ end
 module.SampleAt = function(tick: number, obj: CompensatedEntity): Matrix?
 	local lo, hi, alpha = findBracket(tick)
 	return sampleBracket(obj, lo, hi, alpha)
+end
+
+-- Anchor point for teleport detection: the part itself for BasePart entities,
+-- otherwise the usual root/head reference position.
+local function entityReference(obj: CompensatedEntity, matrix: Matrix): Vector3?
+	if obj:IsA("BasePart") then
+		local own = matrix[obj]
+		if own then
+			return own.Position
+		end
+	end
+
+	return module.GetReferencePosition(matrix)
 end
 
 module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
@@ -367,33 +404,31 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 		return module.DropEntity(obj)
 	end
 
-	if obj:IsA("Player") then
-		-- the previous snapshot is not necessarily tick - 1
-		local prevRecord: Matrix? = nil
-		for t = tick - 1, tick - module.max_ticks, -1 do
-			if module.history[t] then
-				prevRecord = module.history[t][obj]
-				break
-			end
+	-- the previous snapshot is not necessarily tick - 1
+	local prevRecord: Matrix? = nil
+	for t = tick - 1, tick - module.max_ticks, -1 do
+		if module.history[t] then
+			prevRecord = module.history[t][obj]
+			break
 		end
+	end
 
-		-- Teleport: mark a break so nothing is interpolated through the jump. Older
-		-- snapshots are kept and only the root counts; otherwise a client could wipe
-		-- its own history (and become unhittable) by flinging a single part around.
-		local from = prevRecord and module.GetReferencePosition(prevRecord)
-		local to = module.GetReferencePosition(matrix)
-		local jumped = from and to and (to - from).Magnitude > module.teleported_distance
+	-- Teleport: mark a break so nothing is interpolated through the jump. Older
+	-- snapshots are kept and only the reference point counts; otherwise a client
+	-- could wipe its own history (and become unhittable) by flinging a part around.
+	local from = prevRecord and entityReference(obj, prevRecord)
+	local to = entityReference(obj, matrix)
+	local jumped = from and to and (to - from).Magnitude > module.teleported_distance
 
-		local broken = module.breaks[tick]
-		if not broken then
-			broken = {}
-			module.breaks[tick] = broken
-		end
-		if jumped then
-			broken[obj] = true
-		else
-			broken[obj] = nil
-		end
+	local broken = module.breaks[tick]
+	if not broken then
+		broken = {}
+		module.breaks[tick] = broken
+	end
+	if jumped then
+		broken[obj] = true
+	else
+		broken[obj] = nil
 	end
 
 	return true
@@ -425,8 +460,9 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 	local skip = ignore or {}
 
 	local dirUnit = direction.Unit
-	local closestHit: HitResult? = nil
-	local closestDist = math.huge
+	local winnerPart: BasePart? = nil
+	local winnerObj: CompensatedEntity? = nil
+	local winnerDist = math.huge
 
 	local lo, hi, alpha = findBracket(tick)
 
@@ -443,39 +479,61 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 			continue
 		end
 
-		local matrix = sampleBracket(obj, lo, hi, alpha)
-		if not matrix then
+		local base, other, weight = bracketFor(obj, lo, hi, alpha)
+		if not base then
 			continue
 		end
 
-		for part, CFrame in pairs(matrix) do
+		for part, cf in pairs(base) do
 			if not (part and part.Parent) then
 				continue
 			end
 
+			local size = part.Size
+			local otherCF = other and other[part]
+
+			-- Broadphase: the interpolated centre stays within `travel` of the
+			-- base centre, and every point of the box is within half its
+			-- diagonal of its centre. When the ray passes farther than that
+			-- from the base centre, the part cannot be hit and the accurate
+			-- interpolated pose is never built.
+			local travel = if otherCF then (otherCF.Position - cf.Position).Magnitude else 0
+			local rel = cf.Position - origin
+			local proj = rel.X * dirUnit.X + rel.Y * dirUnit.Y + rel.Z * dirUnit.Z
+			local along = math_max(proj, 0)
+			if (rel - dirUnit * along).Magnitude > size.Magnitude * 0.5 + travel then
+				continue
+			end
+
+			local pose = if otherCF then cf:Lerp(otherCF, weight) else cf
+
 			-- use dirUnit so `dist` comes back in studs, consistent with the
 			-- Position computed below (origin + dirUnit * dist)
-			local hit, dist = Utils.IntersectRayWithOBB(origin, dirUnit, CFrame, part.Size)
+			local hit, dist = Utils.IntersectRayWithOBB(origin, dirUnit, pose, size)
 			if not dist then
 				continue
 			end
 
-			if hit and dist < closestDist then
-				closestDist = dist
-				closestHit = {
-					Part = part,
-					Instance = obj,
-
-					Position = origin + (dirUnit * dist),
-					Distance = dist,
-					-- already a fresh table, so callers can't mutate the history
-					matrix = matrix,
-				}
+			if hit and dist < winnerDist then
+				winnerDist = dist
+				winnerPart = part
+				winnerObj = obj
 			end
 		end
 	end
 
-	return closestHit
+	if winnerObj and winnerPart then
+		return {
+			Part = winnerPart,
+			Instance = winnerObj,
+			Position = origin + (dirUnit * winnerDist),
+			Distance = winnerDist,
+			-- sampled once, only for the winner, so callers cannot mutate history
+			matrix = sampleBracket(winnerObj, lo, hi, alpha) or ({} :: Matrix),
+		}
+	end
+
+	return nil
 end
 
 -- Best position to treat as the shooter's muzzle within a rewound snapshot:

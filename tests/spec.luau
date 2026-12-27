@@ -145,10 +145,32 @@ test("no ghost hitbox in the middle of a teleport", function()
 	moveto(t, V.n(200, 0, 50))
 	run(M, 5, 30)
 	local now = NOW * 64
-	for i = 0, 300 do
-		assert(not M.TraceBullet(V.n(100, 0, 0), FWD, now - i / 10), "ghost")
+	for i = 0, 3000 do
+		assert(not M.TraceBullet(V.n(100, 0, 0), FWD, now - i / 100), "ghost")
 	end
 	assert(M.TraceBullet(V.n(200, 0, 0), FWD, now) and M.TraceBullet(ORIGIN, FWD, now - 20))
+end)
+
+test("no ghost hitbox in the middle of a tracked entity teleport", function()
+	local cover = part("Cover", wsroot, V.n(0, 0, 50))
+	M.AddAdditionalEntity(cover)
+	run(M, 30, 30)
+	cover.CFrame = cf(V.n(200, 0, 50))
+	run(M, 5, 30)
+	local now = NOW * 64
+	for i = 0, 3000 do
+		assert(not M.TraceBullet(V.n(100, 0, 0), FWD, now - i / 100), "ghost")
+	end
+	assert(M.TraceBullet(V.n(200, 0, 0), FWD, now) and M.TraceBullet(ORIGIN, FWD, now - 20))
+end)
+
+test("destroyed tracked entity is dropped", function()
+	local cover = part("Cover", wsroot, V.n(0, 0, 50))
+	M.AddAdditionalEntity(cover)
+	run(M, 5, 64)
+	cover:Destroy()
+	run(M, 2, 64)
+	assert(next(M.list) == nil, "entity still tracked")
 end)
 
 test("ValidateTick clamps", function()
