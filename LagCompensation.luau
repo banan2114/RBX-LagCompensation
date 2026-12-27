@@ -142,7 +142,7 @@ local module = {
 -- once and reused; per-call extras (the shooter, an ignore set) are appended
 -- to the cached filter arrays for the duration of the raycast only.
 local trackedPlayers: {Player} = {}
-local connectedPlayers: {[Player]: boolean} = {}
+local connectedPlayers: {[Player]: boolean} = setmetatable({} :: {[Player]: boolean}, { __mode = "k" }) -- weak keys: departed players must not be retained
 local playersFilterDirty = true
 
 local function syncPlayers(): {Player}
@@ -930,6 +930,7 @@ local playerRemoving = Players.PlayerRemoving
 if playerRemoving then
 	playerRemoving:Connect(function(player)
 		module.pingSmooth[player] = nil
+		connectedPlayers[player] = nil
 	end)
 end
 
@@ -985,7 +986,7 @@ end
 -- tables: entities are marked with an epoch instead of a union set, and
 -- survivor records come from a reused pool.
 local traceEpoch = 0
-local seenMark: {[CompensatedEntity]: number} = {}
+local seenMark: {[CompensatedEntity]: number} = setmetatable({} :: {[CompensatedEntity]: number}, { __mode = "k" }) -- weak keys: epochs of long-gone entities must not retain them
 local entityScratch: {CompensatedEntity} = {}
 local survivorPool: {Survivor} = {}
 

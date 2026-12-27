@@ -57,7 +57,7 @@ rawset(wsroot,"Raycast",function(_,from,delta,params)
       if t0<=t1 and t0>=0 and t0<=1 then return w end -- origin inside => not detected, as in Roblox
     end end return nil end)
 local PLAYERS={}
-local PS={GetPlayers=function() return PLAYERS end}
+local PS={GetPlayers=function() return PLAYERS end, PlayerRemoving=signal()}
 local game={GetService=function(_,n) if n=="Players" then return PS end return {AddItem=function() end} end}
 local RaycastParams={new=function() return {} end}
 local Enum={RaycastFilterType={Exclude=1},Material={SmoothPlastic=1}}

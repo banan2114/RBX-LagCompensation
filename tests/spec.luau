@@ -321,6 +321,13 @@ test("entries recorded without metadata still trace (fallback)", function()
 	assert(res.hit and res.hit.Instance == t, "fallback metadata should still hit")
 end)
 
+test("PlayerRemoving clears per-player state", function()
+	local p = player("S", ORIGIN)
+	M.pingSmooth[p] = 0.5
+	PS.PlayerRemoving:Fire(p)
+	assert(M.pingSmooth[p] == nil, "pingSmooth entry should be cleared on leave")
+end)
+
 test("ValidateTick clamps", function()
 	local now = math.floor(NOW * 64 + 0.5)
 	for _, lag in { 0, 3, 11, 32 } do assert(M.ValidateTick(now - lag) == now - lag) end
