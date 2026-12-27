@@ -4,7 +4,7 @@ local failed = 0
 
 local function test(name, fn)
 	reset(M)
-	M.stamps, M.breaks = {}, {}
+	M.stamps, M.breaks, M.pingSmooth = {}, {}, {}
 	local ok, err = pcall(fn)
 	if not ok then failed += 1 end
 	print((if ok then "ok    " else "FAIL  ") .. name .. (if ok then "" else "  -> " .. tostring(err)))
@@ -231,6 +231,43 @@ test("DrawMatrix without an Effects folder does not error", function()
 	local matrix = M.SampleAt(math.floor(NOW * 64), t)
 	assert(matrix, "snapshot exists")
 	M.DrawMatrix(matrix) -- mock workspace has no Effects child: warn + skip, never throw
+end)
+
+test("unparented (despawned) entity is dropped and no longer hittable", function()
+	local npc = new("Model", "NPC", wsroot)
+	part("HumanoidRootPart", npc, V.n(0, 0, 50))
+	M.AddAdditionalEntity(npc)
+	run(M, 30, 64)
+	assert(M.TraceBullet(ORIGIN, FWD, math.floor(NOW * 64)), "tracked before despawn")
+	npc.Parent = nil
+	run(M, 2, 64)
+	assert(next(M.list) == nil, "entity still tracked")
+	assert(not M.TraceBullet(ORIGIN, FWD, math.floor(NOW * 64)), "ghost hitbox after despawn")
+end)
+
+test("ray grazing exactly along a face plane still hits", function()
+	local t = player("T", V.n(0, 0, 50)) -- HumanoidRootPart faces at x = +-1
+	run(M, 30, 64)
+	local tick = math.floor(NOW * 64)
+	local graze = M.TraceBullet(V.n(1, 0, 0), FWD, tick)
+	assert(graze and graze.Part.Name == "HumanoidRootPart", "grazing ray missed")
+	assert(not M.TraceBullet(V.n(2, 0, 0), FWD, tick), "parallel ray outside the slab must miss")
+end)
+
+test("ResolveTick smooths ping spikes and returns fractional ticks", function()
+	local sh = player("S", ORIGIN, 0.05)
+	run(M, 64, 64)
+	local before = M.ResolveTick(sh)
+	sh.ping = 0.4 -- spike
+	run(M, 2, 64)
+	local afterSpike = M.ResolveTick(sh)
+	local rawTick = NOW * 64 - (0.4 + M.interp_delay) * 64
+	run(M, 64, 64)
+	local settled = M.ResolveTick(sh)
+	assert(math.abs(before % 1) > 0.1, "tick should be fractional, got " .. tostring(before))
+	assert(before > afterSpike, "rewind should grow after the spike")
+	assert(afterSpike > rawTick + 4, "brief spike must be smoothed, not fully rewound")
+	assert(math.abs(settled - (NOW * 64 - (0.4 + M.interp_delay) * 64)) < 2, "smoothed ping should converge to the new level")
 end)
 
 test("ValidateTick clamps", function()

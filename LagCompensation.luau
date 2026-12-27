@@ -62,30 +62,45 @@ local Utils = {
 	end
 
 	Utils.IntersectRayWithOBB = function(rayOrigin: Vector3, rayDir: Vector3, partCFrame: CFrame, partSize: Vector3): (boolean, number?)
-		local lp = partCFrame:PointToObjectSpace(rayOrigin)
-		local ld = partCFrame:VectorToObjectSpace(rayDir)
-		local h = partSize * 0.5
+	local lp = partCFrame:PointToObjectSpace(rayOrigin)
+	local ld = partCFrame:VectorToObjectSpace(rayDir)
+	local h = partSize * 0.5
 
-		-- guard against division by zero for rays parallel to a slab axis:
-		-- a zero component would produce inf (ok) or 0/0 = NaN (breaks min/max)
-		local EPS = 1e-9
-		local invX = if math.abs(ld.X) > EPS then 1 / ld.X else math.huge
-		local invY = if math.abs(ld.Y) > EPS then 1 / ld.Y else math.huge
-		local invZ = if math.abs(ld.Z) > EPS then 1 / ld.Z else math.huge
-
-		local t0 = Vector3.new((-h.X - lp.X) * invX, (-h.Y - lp.Y) * invY, (-h.Z - lp.Z) * invZ)
-		local t1 = Vector3.new((h.X - lp.X) * invX, (h.Y - lp.Y) * invY, (h.Z - lp.Z) * invZ)
-
-		-- idk how stack works in luau, so this ok
-		local minX, maxX = math_min(t0.X, t1.X), math_max(t0.X, t1.X)
-		local minY, maxY = math_min(t0.Y, t1.Y), math_max(t0.Y, t1.Y)
-		local minZ, maxZ = math_min(t0.Z, t1.Z), math_max(t0.Z, t1.Z)
-
-		local tMin = math_max(minX, minY, minZ, 0)
-		local tMax = math_min(maxX, maxY, maxZ)
-
-		return tMin <= tMax, tMin
+	-- Slab test per axis. A (near-)parallel axis is handled without
+	-- division: multiplying by inf used to produce NaN (`0 * inf`) when
+	-- the origin sat exactly on a face plane, missing grazing hits.
+	local EPS = 1e-9
+	local function slab(pos: number, dir: number, half: number): (number, number, boolean)
+		if math.abs(dir) <= EPS then
+			if pos < -half or pos > half then
+				return 0, 0, false
+			end
+			return -math.huge, math.huge, true
+		end
+		local inv = 1 / dir
+		local t1 = (-half - pos) * inv
+		local t2 = (half - pos) * inv
+		return math_min(t1, t2), math_max(t1, t2), true
 	end
+
+	local minX, maxX, okX = slab(lp.X, ld.X, h.X)
+	if not okX then
+		return false, nil
+	end
+	local minY, maxY, okY = slab(lp.Y, ld.Y, h.Y)
+	if not okY then
+		return false, nil
+	end
+	local minZ, maxZ, okZ = slab(lp.Z, ld.Z, h.Z)
+	if not okZ then
+		return false, nil
+	end
+
+	local tMin = math_max(minX, minY, minZ, 0)
+	local tMax = math_min(maxX, maxY, maxZ)
+
+	return tMin <= tMax, tMin
+end
 
 	warnf = function(s: string, ...: any)
 		return warn(string.format(s, ...))
@@ -96,6 +111,7 @@ local module = {
 	history = {} :: {[number]: {[CompensatedEntity]: Matrix}},
 	stamps = {} :: {[number]: number},  -- exact (fractional) tick each snapshot was taken at
 	breaks = {} :: {[number]: IgnoreSet}, -- entities that teleported right before a snapshot
+	pingSmooth = {} :: {[Player]: number}, -- exponential moving average of GetNetworkPing, sampled in Run()
 	list = {},
 	max_time = 0.5,
 	max_ticks = Utils.toTicks(0.5),
@@ -194,6 +210,14 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 		return
 	end
 
+	-- Not parented into the game (destroyed, or despawned by unparenting):
+	-- its descendants may still point at it, but there is nothing in the
+	-- world to record. Returning nil lets Backtrack drop the entity;
+	-- re-register it after parenting it back in.
+	if not obj.Parent then
+		return
+	end
+
 	local result = {}
 
 	-- GetDescendants() does not include the object itself; a part without a
@@ -206,11 +230,6 @@ module.GetEntityMatrix = function(obj: CompensatedEntity, itself: boolean?): Mat
 		if part:IsA("BasePart") and isRecordable(part) then
 			result[part] = part.CFrame
 		end
-	end
-
-	-- nothing left to record (e.g. the entity was destroyed): let Backtrack drop it
-	if not obj.Parent and next(result) == nil then
-		return
 	end
 
 	return result
@@ -463,6 +482,31 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	return true
 end
 
+-- Ping smoothing: a spike between shots would otherwise make the rewind
+-- tick jump around. Sampled every Run() per player with a ~0.25s time
+-- constant; ResolveTick falls back to the raw value for players that have
+-- not been sampled yet (e.g. Run() has not been called yet).
+local PING_TAU = 0.25
+local lastSampleNow: number? = nil
+
+local function samplePing(player: Player, dt: number)
+	local sampled = player:GetNetworkPing()
+	local prev = module.pingSmooth[player]
+	if prev == nil then
+		module.pingSmooth[player] = sampled
+	elseif dt > 0 then
+		local alpha = 1 - math.exp(-dt / PING_TAU)
+		module.pingSmooth[player] = prev + (sampled - prev) * alpha
+	end
+end
+
+local playerRemoving = Players.PlayerRemoving
+if playerRemoving then
+	playerRemoving:Connect(function(player)
+		module.pingSmooth[player] = nil
+	end)
+end
+
 module.Run = function()
 	local now = workspace:GetServerTimeNow()
 	local tick = Utils.toTicks(now)
@@ -474,9 +518,14 @@ module.Run = function()
 	end
 	module.stamps[tick] = now * Utils.tickrate
 
+	local pingDt = if lastSampleNow then now - lastSampleNow else 0
+
 	for _, player in Players:GetPlayers() do
+		samplePing(player, pingDt)
 		module.Backtrack(player, tick)
 	end
+
+	lastSampleNow = now
 
 	for obj in pairs(module.list) do
 		module.Backtrack(obj, tick)
@@ -586,14 +635,15 @@ end
 -- Server-estimated rewind: how far back the shooter actually saw the world,
 -- derived from the SERVER's ping measurement (not a client-declared timestamp)
 -- plus the client interpolation delay, clamped to the history window.
+-- The tick is fractional (poses interpolate to it exactly) and the ping is
+-- the smoothed value sampled in Run(), so spikes do not jerk the rewind.
 module.ResolveTick = function(player: Player): number
-	local serverTick = Utils.getTickcount()
-	local rewind = Utils.toTicks(player:GetNetworkPing() + module.interp_delay)
+	local now = workspace:GetServerTimeNow() * Utils.tickrate
+	local ping = module.pingSmooth[player] or player:GetNetworkPing()
+	local tick = now - (ping + module.interp_delay) * Utils.tickrate
+	local oldest = now - module.max_ticks
 
-	local tick = serverTick - rewind
-	local oldest = serverTick - module.max_ticks
-
-	return math_max(oldest, math_min(serverTick, tick))
+	return math_max(oldest, math_min(now, tick))
 end
 
 -- True if solid world geometry sits between `from` and `to`. Players, tracked

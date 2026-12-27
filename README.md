@@ -92,6 +92,8 @@ LagComp.AddAdditionalEntity(npcModel)    -- Model or BasePart
 LagComp.RemoveAdditionalEntity(npcModel)
 ```
 
+Tracked entities must be parented into the game. Destroying an entity — or despawning it by setting its `Parent` to `nil` — drops it from tracking automatically (its history is erased); register it again after parenting it back in if it should be tracked again.
+
 ## API
 
 | Function | Description |
@@ -101,7 +103,7 @@ LagComp.RemoveAdditionalEntity(npcModel)
 | `Configure({tickrate?, historySeconds?})` | One-call setup: sets `tickrate` and the history window (`max_time` + `max_ticks`) together. Call before the first `Run()`. |
 | `Run()` | Snapshot all tracked instances for the current tick and expire old snapshots. Call once per server step. |
 | `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the world interpolated to `tick` (may be fractional). Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
-| `ResolveTick(player) -> number` | Tick to rewind to, from the server's ping measurement + `interp_delay`, clamped to the window. |
+| `ResolveTick(player) -> number` | Fractional tick to rewind to: server time minus (smoothed ping + `interp_delay`), clamped to the window. Ping is an exponential moving average sampled in `Run()` (~0.25 s), so spikes do not jerk the rewind. |
 | `ValidateTick(clientTick) -> number` | Clamp a client-reported tick into `[serverTick - max_ticks, serverTick]` (used by the raw path, not by `Resolve`). |
 | `IsBlocked(from, to, shooter?) -> boolean` | True if static world geometry sits between two points (players/entities/debug parts excluded). |
 | `AddAdditionalEntity(obj)` / `RemoveAdditionalEntity(obj)` | Start / stop tracking a non-player `Model` or `BasePart`. |
@@ -146,12 +148,12 @@ Set these fields on the returned module before use:
 
 - **Server only.** The module is a singleton; there is one shared history for the whole server.
 - **Line of sight is checked against the *current* static world**, not the rewound one. Walls are fine; fast-moving platforms or doors can produce occasional wrong occlusion. Moving cover that needs rewinding should be tracked as an entity and tested separately.
-- **The rewind is rounded to a whole tick**, so `Resolve` can be off by up to half a tick (~8 ms at 64).
+- **The rewind tick is fractional**, but it is still an estimate: it assumes in/out network delay is symmetric and the client adds exactly `interp_delay` of interpolation, and the smoothed ping lags real ping changes by a few hundred milliseconds after a step change.
 - **Tick source is wall-clock based.** Ticks come from `GetServerTimeNow()`, not the frame counter, so some ticks have no snapshot. Hits are interpolated across the gap, but a lower `Run()` rate still means coarser movement.
 - **Recorded positions are only as trustworthy as network ownership.** By default a player's own character is client-authoritative, so their history reflects what their client replicated. For competitive integrity set character network ownership to the server and/or validate movement speed; the teleport guard is a coarse backstop, not full anti-cheat.
 - **`ShowBacktrack` / debug draw** expect a `workspace.Effects` folder and parent temporary parts there; without one they warn once and draw nothing.
 - **No hits at all?** Check, in order: `Run()` runs on the server every `Heartbeat`; character parts have `CanQuery = true` (parts failing `partFilter` are also skipped); the shooter has a living character (`result.invalidShooter`); `result.originAdjusted` — the client origin was snapped because it was too far from the shooter's body or behind geometry (see `origin_tolerance`).
-- **Shots land where the target *was*:** tune `interp_delay` against how your client actually renders remote players; the rewind is `GetNetworkPing()` (round trip) + `interp_delay`, clamped to the history window, so very high ping players are under-compensated once they hit the window cap.
+- **Shots land where the target *was*:** tune `interp_delay` against how your client actually renders remote players; the rewind is the smoothed `GetNetworkPing()` (round trip, sampled in `Run()`) + `interp_delay`, clamped to the history window, so very high ping players are under-compensated once they hit the window cap.
 
 ## Tests
 
