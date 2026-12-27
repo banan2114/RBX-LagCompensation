@@ -28,25 +28,44 @@ RunService.Heartbeat:Connect(function()
 	LagComp.Run()
 end)
 
-fireRemote.OnServerEvent:Connect(function(player, origin, direction, clientTick)
-	local tick = LagComp.ValidateTick(clientTick)
-	local hit = LagComp.TraceBullet(origin, direction, tick, { player })
-	if hit then
-		-- hit.Instance, hit.Part, hit.Position, hit.Distance
-		applyDamage(hit.Instance)
+fireRemote.OnServerEvent:Connect(function(player, origin, direction)
+	local result = LagComp.Resolve(player, origin, direction)
+	if result.hit then
+		-- result.hit.Instance, result.hit.Part, result.hit.Position, result.hit.Distance
+		applyDamage(result.hit.Instance)
 	end
 end)
 ```
 
-**Client** — timestamp the shot with the tick you saw:
+**Client** — just send where you aimed:
 
 ```lua
-local TICKRATE = 64
-local tick = math.floor(workspace:GetServerTimeNow() * TICKRATE + 0.5)
-fireRemote:FireServer(origin, direction, tick)
+fireRemote:FireServer(muzzlePosition, aimDirection)
 ```
 
-Never trust client-supplied `origin`/`direction` for anything but the rewind test — validate damage, fire rate and range on the server.
+`Resolve` fixes the rewind amount from the server's own ping measurement, so the
+client does **not** send a timestamp. It also clamps a spoofed `origin` to the
+shooter's real position, caps range, and rejects shots with no line of sight —
+see [Safe resolution](#safe-resolution). Still enforce damage, fire rate and
+ammo on the server yourself.
+
+### Safe resolution
+
+`Resolve` is the recommended entry point. `TraceBullet` is the raw primitive it
+is built on and trusts its inputs completely — only call it directly if you are
+doing your own validation.
+
+```lua
+local result = LagComp.Resolve(player, origin, direction, {
+	ignore  = { [otherEntity] = true }, -- extra entities to skip (shooter always skipped)
+	range   = 500,                      -- override module.max_range for this shot
+	skipLOS = false,                    -- set true to skip the world line-of-sight check
+})
+-- result.hit            : HitResult?  (nil if nothing hit or the hit was rejected)
+-- result.tick           : number      (tick the world was rewound to)
+-- result.originAdjusted : boolean     (client origin was snapped to the shooter's position)
+-- result.rejectedByLOS  : boolean     (a hit existed but static geometry blocked it)
+```
 
 ## Tracking non-player entities
 
@@ -61,9 +80,12 @@ LagComp.RemoveAdditionalEntity(npcModel)
 
 | Function | Description |
 | --- | --- |
+| `Resolve(player, origin, direction, opts?) -> ResolveResult` | **Recommended.** Validated hit resolution: server-estimated rewind, origin clamp, range cap and world line-of-sight check. |
 | `Run()` | Snapshot all tracked instances for the current tick and expire old snapshots. Call once per server step. |
-| `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Ray-vs-OBB test against the snapshot at `tick`. `ignore` is a set `{ [entity] = true }` (or array) of entities to skip. Returns the closest hit or `nil`. |
-| `ValidateTick(clientTick) -> number` | Clamp a client-reported tick into `[serverTick - max_ticks, serverTick]`. |
+| `TraceBullet(origin, direction, tick, ignore?) -> HitResult?` | Raw ray-vs-OBB test against the snapshot at `tick`. Trusts its inputs. `ignore` is a set `{ [entity] = true }`. Returns the closest hit or `nil`. |
+| `ResolveTick(player) -> number` | Tick to rewind to, from the server's ping measurement + `interp_delay`, clamped to the window. |
+| `ValidateTick(clientTick) -> number` | Clamp a client-reported tick into `[serverTick - max_ticks, serverTick]` (used by the raw path, not by `Resolve`). |
+| `IsBlocked(from, to, shooter?) -> boolean` | True if static world geometry sits between two points (players/entities/debug parts excluded). |
 | `AddAdditionalEntity(obj)` / `RemoveAdditionalEntity(obj)` | Start / stop tracking a non-player `Model` or `BasePart`. |
 | `DropEntity(obj)` | Forget an entity and all its history. |
 | `ClearHistory(obj)` | Remove an entity from every stored snapshot. |
@@ -93,15 +115,20 @@ Set these fields on the returned module before use:
 | --- | --- | --- |
 | `max_time` | `0.5` | Seconds of history to keep. |
 | `max_ticks` | `toTicks(0.5)` | History window in ticks; keep in sync with `max_time`. |
-| `teleported_distance` | `64` | If a player's average per-part shift between consecutive ticks exceeds this, their history is dropped (teleport guard). |
+| `teleported_distance` | `64` | If a player's largest per-part shift between consecutive ticks exceeds this, their pre-teleport history is discarded (the current tick is kept, so they stay hittable). |
+| `max_range` | `1000` | Studs; hard cap on `Resolve` trace distance. |
+| `interp_delay` | `0.1` | Seconds of client interpolation delay added to ping when `Resolve` picks the rewind tick. |
+| `origin_tolerance` | `12` | Studs; if the client `origin` is farther than this from the shooter's rewound position, `Resolve` snaps it back. |
 
 `tickrate` (default `64`) lives in the internal `Utils` table and must match the rate at which `Run()` is driven and the client computes its tick.
 
 ## Notes & limitations
 
 - **Server only.** The module is a singleton; there is one shared history for the whole server.
-- **`ValidateTick` is a simple heuristic.** It does not yet account for client interpolation/lerp delay (`-- todo` in source), so the rewind amount is approximate.
+- **Line of sight is checked against the *current* static world**, not the rewound one. Walls are fine; fast-moving platforms or doors can produce occasional wrong occlusion. Moving cover that needs rewinding should be tracked as an entity and tested separately.
+- **Hits snap to the nearest stored tick.** `Resolve` does not interpolate between the two snapshots bracketing the exact client time, so there is up to ~`1/tickrate` s of positional error at high speeds.
 - **Tick source is wall-clock based.** Ticks come from `GetServerTimeNow()`, not the frame counter, so at frame rates that don't line up with `tickrate` some tick buckets are skipped. Keep `tickrate` at or below your `Run()` rate.
+- **Recorded positions are only as trustworthy as network ownership.** By default a player's own character is client-authoritative, so their history reflects what their client replicated. For competitive integrity set character network ownership to the server and/or validate movement speed; the teleport guard is a coarse backstop, not full anti-cheat.
 - **`ShowBacktrack` / debug draw** expect a `workspace.Effects` folder and parent temporary parts there.
 
 ## License

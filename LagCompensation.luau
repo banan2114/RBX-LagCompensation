@@ -11,6 +11,22 @@ export type HitResult = {
 	matrix: Matrix,
 }
 
+-- a set of entities to skip during a trace
+export type IgnoreSet = {[CompensatedEntity]: boolean}
+
+export type ResolveOptions = {
+	ignore: IgnoreSet?,     -- extra entities to skip (the shooter is always skipped)
+	skipLOS: boolean?,      -- skip the world line-of-sight check
+	range: number?,         -- override module.max_range for this shot
+}
+
+export type ResolveResult = {
+	hit: HitResult?,        -- nil if nothing was hit or the hit was rejected
+	tick: number,           -- the tick the world was rewound to
+	originAdjusted: boolean,-- true if the client origin was snapped to the shooter's position
+	rejectedByLOS: boolean, -- true if a hit existed but world geometry blocked it
+}
+
 local math_min, math_max = math.min, math.max
 
 -- forward-declared so it is a module-local (not a global) yet visible everywhere below
@@ -18,6 +34,7 @@ local warnf: (string, ...any) -> ()
 
 local Debris = game:GetService("Debris")
 local Players = game:GetService("Players")
+local Workspace = workspace
 
 local DEBUG_TRANSPARENCY = 0.9
 local DEBUG_COLOR = Color3.new(1, 1, 1)
@@ -74,6 +91,11 @@ local module = {
 	max_time = 0.5,
 	max_ticks = Utils.toTicks(0.5),
 	teleported_distance = 64,
+
+	-- safe-resolve layer config (see module.Resolve)
+	max_range = 1000,        -- studs; hard cap on trace distance
+	interp_delay = 0.1,      -- seconds; client interpolation delay added to ping when rewinding
+	origin_tolerance = 12,   -- studs; max allowed gap between client origin and the shooter's rewound position
 }
 
 module.ClearHistory = function(obj: CompensatedEntity)
@@ -239,39 +261,41 @@ module.DropEntity = function(obj: CompensatedEntity): boolean
 	return false
 end
 
--- this is dem heavy shit, i hate it. if i could kill it - i would
+-- Largest per-part positional delta between two snapshots. Returns the MAX (not
+-- the average): a single teleporting part must not be diluted by parts that
+-- stayed put, otherwise the teleport guard can be trivially evaded.
 module.GetMatrixShift = function(a: Matrix, b: Matrix, tolerance: number): number
-	local total = 0
-	local count = 0
+	local maxShift = 0
 
 	for part, cfA in pairs(a) do
 		local cfB = b[part]
 		if cfB and part.Parent then
 			local len = (cfA.Position - cfB.Position).Magnitude
-			if len > tolerance then
-				total += len
+			if len > tolerance and len > maxShift then
+				maxShift = len
 			end
-			count += 1
 		end
 	end
 
-	if count == 0 then
-		return 0
-	end
-
-	return total / count
+	return maxShift
 end
 
 module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 	local matrix = module.GetMatrix(obj)
 	if not matrix then
-		warnf("failed to get matrix for %s at %s tick", obj.Name, tick)
+		-- A player with no character yet, or dead, is a normal state, not an
+		-- error: skip this tick quietly and keep whatever history already exists
+		-- (so a shot aimed at a still-valid past tick can still resolve). Only a
+		-- tracked non-player entity that has genuinely vanished gets dropped.
+		if obj:IsA("Player") then
+			return true
+		end
 		return module.DropEntity(obj)
 	end
 
 	local curRecord = module.RecordMatrix(obj, tick, matrix)
 
-	if not curRecord then
+	if not curRecord or type(curRecord) ~= "table" then
 		warnf("failed to record matrix for %s at %s tick", obj.Name, tick)
 		return module.DropEntity(obj)
 	end
@@ -281,12 +305,15 @@ module.Backtrack = function(obj: CompensatedEntity, tick: number): boolean
 
 		-- only compare when we actually have a previous snapshot; otherwise
 		-- GetMatrixShift(nil, ...) would error on pairs(nil)
-		if prevRecord and type(curRecord) == "table" then
+		if prevRecord then
 			local shift = module.GetMatrixShift(prevRecord, curRecord :: Matrix, 0.1)
 
-			-- got teleported, drop entity history
+			-- Teleport: discard the now-meaningless pre-teleport history so nobody
+			-- can backtrack a shot through the jump, but KEEP the current tick so
+			-- the player stays hittable at their new position right away.
 			if shift > module.teleported_distance then
-				return module.DropEntity(obj)
+				module.ClearHistory(obj)
+				module.history[tick][obj] = matrix
 			end
 		end
 	end
@@ -314,8 +341,8 @@ module.Run = function()
 	module.ClearExpired()
 end
 
-module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number, ignore: {CompensatedEntity}?): HitResult?
-	ignore = ignore or {}
+module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number, ignore: IgnoreSet?): HitResult?
+	local skip = ignore or {}
 
 	local dirUnit = direction.Unit
 	local closestHit: HitResult? = nil
@@ -327,7 +354,7 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 	end
 
 	for obj, matrix in pairs(tickdata) do
-		if ignore[obj] then
+		if skip[obj] then
 			continue
 		end
 
@@ -351,13 +378,133 @@ module.TraceBullet = function(origin: Vector3, direction: Vector3, tick: number,
 
 					Position = origin + (dirUnit * dist),
 					Distance = dist,
-					matrix = matrix,
+					-- shallow copy so callers can't mutate the live history snapshot
+					matrix = table.clone(matrix),
 				}
 			end
 		end
 	end
 
 	return closestHit
+end
+
+-- Best position to treat as the shooter's muzzle within a rewound snapshot:
+-- the root part if present, else the head, else any part.
+module.GetReferencePosition = function(matrix: Matrix): Vector3?
+	local fallback: Vector3? = nil
+
+	for part, cf in pairs(matrix) do
+		if part.Name == "HumanoidRootPart" then
+			return cf.Position
+		elseif part.Name == "Head" then
+			fallback = cf.Position
+		elseif not fallback then
+			fallback = cf.Position
+		end
+	end
+
+	return fallback
+end
+
+-- Server-estimated rewind: how far back the shooter actually saw the world,
+-- derived from the SERVER's ping measurement (not a client-declared timestamp)
+-- plus the client interpolation delay, clamped to the history window.
+module.ResolveTick = function(player: Player): number
+	local serverTick = Utils.getTickcount()
+	local rewind = Utils.toTicks(player:GetNetworkPing() + module.interp_delay)
+
+	local tick = serverTick - rewind
+	local oldest = serverTick - module.max_ticks
+
+	return math_max(oldest, math_min(serverTick, tick))
+end
+
+-- True if solid world geometry sits between `from` and `to`. Players, tracked
+-- entities and debug parts are excluded, so only static map geometry blocks the
+-- shot (their live positions differ from the rewound ones anyway).
+module.IsBlocked = function(from: Vector3, to: Vector3, shooter: CompensatedEntity?): boolean
+	local delta = to - from
+	if delta.Magnitude < 1e-4 then
+		return false
+	end
+
+	local filter: {Instance} = {}
+	for _, p in Players:GetPlayers() do
+		if p.Character then
+			table.insert(filter, p.Character)
+		end
+	end
+	for obj in pairs(module.list) do
+		table.insert(filter, obj :: Instance)
+	end
+	local effects = Workspace:FindFirstChild("Effects")
+	if effects then
+		table.insert(filter, effects)
+	end
+	if shooter and shooter:IsA("Instance") then
+		table.insert(filter, shooter)
+	end
+
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = filter
+	params.IgnoreWater = true
+
+	return Workspace:Raycast(from, delta, params) ~= nil
+end
+
+-- High-level, validated hit resolution. Prefer this over calling TraceBullet
+-- directly from a remote handler: it fixes the rewind amount server-side,
+-- clamps a spoofed origin to the shooter's real position, caps range, and
+-- rejects shots that have no line of sight through the static world.
+module.Resolve = function(player: Player, origin: Vector3, direction: Vector3, opts: ResolveOptions?): ResolveResult
+	local options = opts or {}
+	local tick = module.ResolveTick(player)
+
+	local result: ResolveResult = {
+		hit = nil,
+		tick = tick,
+		originAdjusted = false,
+		rejectedByLOS = false,
+	}
+
+	if direction.Magnitude < 1e-4 then
+		return result
+	end
+	local dirUnit = direction.Unit
+
+	-- clamp a spoofed origin to where the shooter actually was at this tick
+	local shooterMatrix = module.GetEntryAt(tick, player) or module.GetMatrix(player)
+	if shooterMatrix then
+		local ref = module.GetReferencePosition(shooterMatrix)
+		if ref and (origin - ref).Magnitude > module.origin_tolerance then
+			origin = ref
+			result.originAdjusted = true
+		end
+	end
+
+	local skip: IgnoreSet = { [player :: CompensatedEntity] = true }
+	if options.ignore then
+		for obj in pairs(options.ignore) do
+			skip[obj] = true
+		end
+	end
+
+	local range = options.range or module.max_range
+	-- TraceBullet re-normalizes direction and returns an unbounded distance, so
+	-- the range cap must be enforced here on the returned Distance.
+	local hit = module.TraceBullet(origin, dirUnit, tick, skip)
+	if hit and hit.Distance > range then
+		hit = nil
+	end
+
+	if hit and not options.skipLOS and module.IsBlocked(origin, hit.Position, player) then
+		hit = nil
+		result.rejectedByLOS = true
+	end
+
+	result.hit = hit
+	return result
 end
 
 return module
